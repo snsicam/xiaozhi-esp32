@@ -11,6 +11,8 @@
 // #include "display/no_display.h"
 #include "button.h"
 
+#include <ssid_manager.h>
+
 #include "esp_video.h"
 #include "esp_video_init.h"
 #include "esp_cam_sensor_xclk.h"
@@ -29,6 +31,11 @@
 #include <esp_lvgl_port.h>
 #include "esp_lcd_touch_gt911.h"
 #define TAG "WaveshareEsp32p4nano"
+
+// 预置默认 WiFi（仅当 NVS 中无任何已保存 SSID 时写入一次，避免覆盖配网结果）。
+// 如需更换 WiFi，改这里后重新编译烧录；或用手机配网网页覆盖。
+#define DEFAULT_WIFI_SSID     "360WiFi20260701-2.4G"
+#define DEFAULT_WIFI_PASSWORD "12344321"
 
 #if CONFIG_XIAOZHI_NETWORK_ETHERNET
 using WaveshareEsp32p4nanoBase = EthernetBoard;
@@ -77,9 +84,9 @@ class WaveshareEsp32p4nano : public WaveshareEsp32p4nanoBase {
 private:
     i2c_master_bus_handle_t codec_i2c_bus_;
     Button boot_button_;
-    LcdDisplay *display__;
+    LcdDisplay *display__ = nullptr;
     EspVideo* camera_ = nullptr;
-    CustomBacklight *backlight_;
+    CustomBacklight *backlight_ = nullptr;
 
     void InitializeCodecI2c() {
         // Initialize I2C peripheral
@@ -270,10 +277,31 @@ public:
     WaveshareEsp32p4nano() :
         boot_button_(BOOT_BUTTON_GPIO) {
         InitializeCodecI2c();
+// 硬件不接屏时关闭 LCD/触摸/背光初始化，避免 DSI read timeout 与 I2C 0x45 NACK 刷屏。
+// 接回屏幕时将下方宏改为 1 即可恢复。
+#ifndef CONFIG_WAVESHARE_P4_NANO_ENABLE_LCD
+#define CONFIG_WAVESHARE_P4_NANO_ENABLE_LCD 0
+#endif
+#if CONFIG_WAVESHARE_P4_NANO_ENABLE_LCD
         InitializeLCD();
         InitializeTouch();
+#endif
         InitializeCamera();
         InitializeButtons();
+#if !CONFIG_XIAOZHI_NETWORK_ETHERNET
+        InitializeDefaultWifi();
+#endif
+    }
+
+    // 预置默认 WiFi：仅当 NVS 中无任何已保存 SSID 时写入一次，
+    // 这样首次启动即可自动连接，无需手动配网；用户后续配网的结果会保留并覆盖。
+    void InitializeDefaultWifi() {
+        auto& ssid_manager = SsidManager::GetInstance();
+        if (!ssid_manager.GetSsidList().empty()) {
+            return;  // 已有保存的 SSID（来自配网或上次预置），不覆盖
+        }
+        ESP_LOGI(TAG, "No saved SSID, injecting default WiFi: %s", DEFAULT_WIFI_SSID);
+        ssid_manager.AddSsid(DEFAULT_WIFI_SSID, DEFAULT_WIFI_PASSWORD);
     }
 
     virtual AudioCodec *GetAudioCodec() override {
@@ -284,6 +312,11 @@ public:
     }
 
     virtual Display *GetDisplay() override {
+        // 未接屏时 display__ 为 nullptr，回退到 NoDisplay（空实现），避免应用层解引用崩溃
+        if (display__ == nullptr) {
+            static NoDisplay no_display;
+            return &no_display;
+        }
         return display__;
     }
 
