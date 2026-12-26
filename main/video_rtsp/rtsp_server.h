@@ -1,0 +1,69 @@
+/*
+ * SPDX-FileCopyrightText: 2025-2026 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+#include "rtsp_params.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RTSP_STREAM_MAIN 0
+#define RTSP_STREAM_SUB 1
+#define RTSP_STREAM_COUNT 2
+#define RTSP_DEFAULT_FPS 30
+
+/**
+ * @brief Called on the transition between no PLAYING clients and >=1 PLAYING client.
+ *
+ * The video pipeline uses this to start/stop camera capture and dual encoding.
+ */
+typedef void (*rtsp_playing_changed_cb)(void* ctx, bool playing);
+
+typedef struct {
+    esp_err_t (*get_params)(uint8_t stream, video_rtsp_enc_params_t* out);
+    esp_err_t (*set_params)(uint8_t stream, const video_rtsp_enc_params_t* in, bool persist);
+    esp_err_t (*force_idr)(void);
+} rtsp_param_handlers_t;
+
+/**
+ * @brief Initialize the RTSP 1.0 server state (no listener yet).
+ *
+ * URLs: rtsp://<ip>/ch0/stream0 (main) and rtsp://<ip>/ch0/stream1 (sub).
+ * Call rtsp_server_listen() once the network is up to start accepting clients.
+ */
+esp_err_t rtsp_server_start(rtsp_playing_changed_cb on_playing_changed,
+                            const rtsp_param_handlers_t* param_handlers, void* ctx);
+
+/**
+ * @brief Start the RTSP TCP listener task on CONFIG_RTSP_PORT.
+ *
+ * Must be called only after the lwIP tcpip thread/mbox is initialized
+ * (i.e. after the board got an IP). Safe to call multiple times: returns
+ * ESP_OK immediately if the listener task already exists.
+ * Listens forever; on transient bind/listen failure it retries instead of
+ * exiting, so the server recovers after a DHCP rebind or interface change.
+ */
+esp_err_t rtsp_server_listen(void);
+
+/**
+ * @brief Broadcast one coded H.264 frame to PLAYING clients of @p stream_id.
+ */
+void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t len);
+
+/**
+ * @brief Update the 90kHz RTP timestamp step for all active sessions.
+ */
+void rtsp_server_set_fps(uint8_t fps);
+
+#ifdef __cplusplus
+}
+#endif

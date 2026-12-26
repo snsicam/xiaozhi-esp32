@@ -1,0 +1,871 @@
+/*
+ * SPDX-FileCopyrightText: 2025-2026 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Minimal RTSP 1.0 server (RFC 2326) for dual-stream H.264 over RTP.
+ *
+ * URLs:
+ *   rtsp://<ip>/ch0/stream0  main stream (1280x960)
+ *   rtsp://<ip>/ch0/stream1  sub stream  (640x480)
+ *
+ * Up to RTSP_MAX_CLIENTS concurrent clients with UDP unicast RTP transport.
+ * Each client is bound to one stream on SETUP; frames are supplied by
+ * rtsp_server_broadcast_h264() from the dual-stream capture/encode pipeline.
+ */
+
+#include "rtsp_server.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "lwip/sockets.h"
+#include "rtp_sender.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char* TAG = "rtsp";
+
+#define RTSP_PORT CONFIG_RTSP_PORT
+#define RTSP_BUF_SIZE 1024
+#define RTSP_STACK_SIZE 8192
+#define RTSP_CLIENT_STACK_SIZE 8192
+#define RTSP_TASK_PRIO 10
+#define RTSP_MAX_CLIENTS 4
+
+/* RTSP session state */
+typedef enum {
+    RTSP_STATE_INIT,
+    RTSP_STATE_READY,
+    RTSP_STATE_PLAYING,
+} rtsp_state_t;
+
+/* Per-client RTSP + RTP session */
+typedef struct {
+    rtp_session_t rtp;
+    rtsp_state_t state;
+    uint32_t session_id;
+    int client_fd;
+    struct sockaddr_in peer;
+    int stream_id;
+    bool in_use;
+} rtsp_client_t;
+
+static struct {
+    rtsp_client_t clients[RTSP_MAX_CLIENTS];
+    SemaphoreHandle_t clients_mutex;
+} s_rtsp;
+
+static volatile int s_playing_clients;
+static rtsp_playing_changed_cb s_on_playing_changed;
+static rtsp_param_handlers_t s_param_handlers;
+static void* s_on_playing_ctx;
+static TaskHandle_t s_listen_task;
+
+/* ---- Client table helpers ----------------------------------------------- */
+
+/* Returns true when the aggregate PLAYING state changed; caller must invoke
+ * s_on_playing_changed only AFTER releasing clients_mutex to avoid deadlock. */
+static bool update_playing_count_locked(void) {
+    int n = 0;
+    for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
+        if (s_rtsp.clients[i].in_use && s_rtsp.clients[i].state == RTSP_STATE_PLAYING) {
+            n++;
+        }
+    }
+    bool was_playing = s_playing_clients > 0;
+    s_playing_clients = n;
+    return was_playing != (n > 0);
+}
+
+static void notify_playing_changed(bool changed) {
+    if (changed && s_on_playing_changed) {
+        s_on_playing_changed(s_on_playing_ctx, s_playing_clients > 0);
+    }
+}
+
+/* Send one H.264 frame to every PLAYING client subscribed to @p stream_id */
+void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t len) {
+    if (stream_id >= RTSP_STREAM_COUNT || !frame || len == 0 || !s_rtsp.clients_mutex) {
+        return;
+    }
+    xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
+    for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
+        rtsp_client_t* c = &s_rtsp.clients[i];
+        if (c->in_use && c->stream_id == (int)stream_id && c->state == RTSP_STATE_PLAYING &&
+            c->rtp.active) {
+            (void)rtp_send_h264_frame(&c->rtp, frame, len);
+        }
+    }
+    xSemaphoreGive(s_rtsp.clients_mutex);
+}
+
+void rtsp_server_set_fps(uint8_t fps) {
+    if (fps == 0 || !s_rtsp.clients_mutex) {
+        return;
+    }
+    xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
+    for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
+        if (s_rtsp.clients[i].in_use && s_rtsp.clients[i].rtp.sock_fd >= 0) {
+            rtp_session_set_fps(&s_rtsp.clients[i].rtp, fps);
+        }
+    }
+    xSemaphoreGive(s_rtsp.clients_mutex);
+}
+
+/* ---- RTSP protocol helpers ---------------------------------------------- */
+
+static int rtsp_get_cseq(const char* request) {
+    const char* p = strstr(request, "CSeq:");
+    if (!p)
+        p = strstr(request, "cseq:");
+    if (!p)
+        return 0;
+    return atoi(p + 5);
+}
+
+static const char* find_substr(const char* hay, size_t hay_len, const char* needle) {
+    size_t n = strlen(needle);
+    if (n > hay_len) {
+        return NULL;
+    }
+    for (size_t i = 0; i + n <= hay_len; i++) {
+        if (memcmp(hay + i, needle, n) == 0) {
+            return hay + i;
+        }
+    }
+    return NULL;
+}
+
+/* Extract the request-target (URI) from the request line */
+static const char* get_request_uri(const char* request, size_t* uri_len) {
+    const char* sp1 = strchr(request, ' ');
+    if (!sp1)
+        return NULL;
+    const char* uri = sp1 + 1;
+    const char* sp2 = strchr(uri, ' ');
+    if (!sp2)
+        return NULL;
+    *uri_len = (size_t)(sp2 - uri);
+    return uri;
+}
+
+/* Map any URI variant (/ch0/stream0, rtsp://ip/ch0/stream0/track1, ...) */
+static int parse_stream_uri(const char* uri, size_t uri_len) {
+    if (find_substr(uri, uri_len, "/ch0/stream0")) {
+        return RTSP_STREAM_MAIN;
+    }
+    if (find_substr(uri, uri_len, "/ch0/stream1")) {
+        return RTSP_STREAM_SUB;
+    }
+    return -1;
+}
+
+/* SET/GET_PARAMETER URI: /ch0/stream0, /ch0/stream1, or /ch0[/control] for both */
+static uint8_t parse_parameter_stream_mask(const char* request) {
+    size_t uri_len = 0;
+    const char* uri = get_request_uri(request, &uri_len);
+    if (!uri) {
+        return 0;
+    }
+    if (find_substr(uri, uri_len, "/ch0/stream0")) {
+        return 1U << RTSP_STREAM_MAIN;
+    }
+    if (find_substr(uri, uri_len, "/ch0/stream1")) {
+        return 1U << RTSP_STREAM_SUB;
+    }
+    if (find_substr(uri, uri_len, "/ch0/control") || find_substr(uri, uri_len, "/ch0")) {
+        return (1U << RTSP_STREAM_MAIN) | (1U << RTSP_STREAM_SUB);
+    }
+    return 0;
+}
+
+/* Locate the message body in a heap-allocated, NUL-terminated request buffer. */
+static char* get_request_body(char* request) {
+    char* sep = strstr(request, "\r\n\r\n");
+    size_t skip = 4;
+    if (!sep) {
+        sep = strstr(request, "\n\n");
+        skip = 2;
+    }
+    if (!sep) {
+        return NULL;
+    }
+    char* body = sep + skip;
+    const char* cl = strstr(request, "Content-Length:");
+    if (!cl) {
+        cl = strstr(request, "content-length:");
+    }
+    if (!cl) {
+        return NULL;
+    }
+    long len = strtol(cl + 15, NULL, 10);
+    if (len <= 0 || body[0] == '\0') {
+        return NULL;
+    }
+    return body;
+}
+
+static bool get_local_addr(int fd, struct sockaddr_in* local) {
+    socklen_t len = sizeof(*local);
+    memset(local, 0, sizeof(*local));
+    return getsockname(fd, (struct sockaddr*)local, &len) == 0 && local->sin_family == AF_INET;
+}
+
+static void get_local_ip(int fd, char* buf, size_t buflen) {
+    struct sockaddr_in local;
+    if (get_local_addr(fd, &local)) {
+        esp_ip4_addr_t ip = {.addr = local.sin_addr.s_addr};
+        esp_ip4addr_ntoa(&ip, buf, buflen);
+        return;
+    }
+    snprintf(buf, buflen, "0.0.0.0");
+}
+
+static int send_response(int fd, const char* resp) { return send(fd, resp, strlen(resp), 0); }
+
+static void __attribute__((noinline)) handle_options(int fd, int cseq) {
+    char resp[256];
+    snprintf(resp, sizeof(resp),
+             "RTSP/1.0 200 OK\r\n"
+             "CSeq: %d\r\n"
+             "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER, SET_PARAMETER\r\n"
+             "\r\n",
+             cseq);
+    send_response(fd, resp);
+}
+
+/* VLC and live555 use GET_PARAMETER / SET_PARAMETER as session keepalive */
+static void __attribute__((noinline)) handle_keepalive(int fd, int cseq, uint32_t session_id) {
+    char resp[256];
+    snprintf(resp, sizeof(resp),
+             "RTSP/1.0 200 OK\r\n"
+             "CSeq: %d\r\n"
+             "Session: %08lx\r\n"
+             "\r\n",
+             cseq, (unsigned long)session_id);
+    send_response(fd, resp);
+}
+
+static void __attribute__((noinline)) handle_describe(int fd, int cseq, const char* request) {
+    size_t uri_len = 0;
+    const char* uri = get_request_uri(request, &uri_len);
+    int stream_id = uri ? parse_stream_uri(uri, uri_len) : -1;
+
+    /* Log the requested URI for debugging (VLC/firewall issues often
+     * manifest as mismatched paths). Default to main stream (0) when the
+     * URI is empty or unrecognized, matching esp32p4-uvc-video's behavior. */
+    if (uri && uri_len > 0) {
+        char uri_copy[128];
+        size_t copy_len = uri_len < sizeof(uri_copy) - 1 ? uri_len : sizeof(uri_copy) - 1;
+        memcpy(uri_copy, uri, copy_len);
+        uri_copy[copy_len] = '\0';
+        ESP_LOGI(TAG, "DESCRIBE URI: %s (stream_id=%d)", uri_copy, stream_id);
+    } else {
+        ESP_LOGW(TAG, "DESCRIBE: no URI parsed (stream_id=-1), defaulting to stream0");
+    }
+    if (stream_id < 0) {
+        stream_id = 0;  /* default to main stream */
+    }
+
+    char local_ip[32];
+    get_local_ip(fd, local_ip, sizeof(local_ip));
+
+    char sdp[320];
+    int sdp_len = snprintf(sdp, sizeof(sdp),
+                           "v=0\r\n"
+                           "o=- 0 0 IN IP4 %s\r\n"
+                           "s=ESP32-P4 Camera stream%d\r\n"
+                           "t=0 0\r\n"
+                           "m=video 0 RTP/AVP 96\r\n"
+                           "c=IN IP4 %s\r\n"
+                           "a=rtpmap:96 H264/90000\r\n"
+                           "a=fmtp:96 packetization-mode=1\r\n"
+                           "a=control:track1\r\n",
+                           local_ip, stream_id, local_ip);
+
+    char resp[768];
+    int resp_len = snprintf(resp, sizeof(resp),
+                            "RTSP/1.0 200 OK\r\n"
+                            "CSeq: %d\r\n"
+                            "Content-Type: application/sdp\r\n"
+                            "Content-Length: %d\r\n"
+                            "\r\n"
+                            "%s",
+                            cseq, sdp_len, sdp);
+    if (resp_len > 0) {
+        send_response(fd, resp);
+    }
+}
+
+/* Parse "Transport: ... client_port=5000-5001" */
+static uint16_t parse_client_port(const char* request) {
+    const char* p = strstr(request, "client_port=");
+    if (!p)
+        return 0;
+    return (uint16_t)atoi(p + 12);
+}
+
+static void __attribute__((noinline)) handle_setup(rtsp_client_t* c, int fd, int cseq,
+                                                   const char* request,
+                                                   struct sockaddr_in* client_addr) {
+    uint16_t client_port = parse_client_port(request);
+    if (client_port == 0) {
+        char resp[256];
+        snprintf(resp, sizeof(resp),
+                 "RTSP/1.0 461 Unsupported Transport\r\n"
+                 "CSeq: %d\r\n\r\n",
+                 cseq);
+        send_response(fd, resp);
+        return;
+    }
+
+    size_t uri_len = 0;
+    const char* uri = get_request_uri(request, &uri_len);
+    int stream_id = uri ? parse_stream_uri(uri, uri_len) : -1;
+    if (stream_id < 0) {
+        stream_id = c->stream_id; /* Some clients send "track1" relative URI */
+    }
+    if (stream_id < 0) {
+        char resp[256];
+        snprintf(resp, sizeof(resp),
+                 "RTSP/1.0 404 Not Found\r\n"
+                 "CSeq: %d\r\n\r\n",
+                 cseq);
+        send_response(fd, resp);
+        return;
+    }
+
+    /* Create this client's RTP socket bound to the RTSP connection's local IP
+     * so media leaves through the same interface (Ethernet or WiFi). */
+    if (c->rtp.sock_fd < 0) {
+        struct sockaddr_in local;
+        uint32_t local_ip = get_local_addr(fd, &local) ? local.sin_addr.s_addr : 0;
+        if (rtp_session_init(&c->rtp, local_ip) != ESP_OK) {
+            char resp[256];
+            snprintf(resp, sizeof(resp),
+                     "RTSP/1.0 500 Internal Server Error\r\n"
+                     "CSeq: %d\r\n\r\n",
+                     cseq);
+            send_response(fd, resp);
+            return;
+        }
+        rtp_session_set_fps(&c->rtp, RTSP_DEFAULT_FPS);
+    }
+
+    xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
+    rtp_session_set_dest(&c->rtp, client_addr->sin_addr.s_addr, client_port);
+    c->session_id = esp_random();
+    c->stream_id = stream_id;
+    uint32_t sid = c->session_id;
+    c->state = RTSP_STATE_READY;
+    xSemaphoreGive(s_rtsp.clients_mutex);
+
+    struct sockaddr_in local;
+    socklen_t local_len = sizeof(local);
+    getsockname(c->rtp.sock_fd, (struct sockaddr*)&local, &local_len);
+    uint16_t server_port = ntohs(local.sin_port);
+
+    char resp[512];
+    snprintf(resp, sizeof(resp),
+             "RTSP/1.0 200 OK\r\n"
+             "CSeq: %d\r\n"
+             "Transport: RTP/AVP;unicast;client_port=%d-%d;server_port=%d-%d\r\n"
+             "Session: %08lx\r\n"
+             "\r\n",
+             cseq, client_port, client_port + 1, server_port, server_port + 1, (unsigned long)sid);
+    send_response(fd, resp);
+
+    ESP_LOGI(TAG, "SETUP stream%d: client_port=%d, session=%08lx", stream_id, client_port,
+             (unsigned long)sid);
+}
+
+static void __attribute__((noinline)) handle_play(rtsp_client_t* c, int fd, int cseq) {
+    xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
+    if (c->state != RTSP_STATE_READY && c->state != RTSP_STATE_PLAYING) {
+        xSemaphoreGive(s_rtsp.clients_mutex);
+        char resp[256];
+        snprintf(resp, sizeof(resp),
+                 "RTSP/1.0 455 Method Not Valid in This State\r\n"
+                 "CSeq: %d\r\n\r\n",
+                 cseq);
+        send_response(fd, resp);
+        return;
+    }
+    if (c->stream_id < 0) {
+        xSemaphoreGive(s_rtsp.clients_mutex);
+        char resp[256];
+        snprintf(resp, sizeof(resp),
+                 "RTSP/1.0 454 Session Not Found\r\n"
+                 "CSeq: %d\r\n\r\n",
+                 cseq);
+        send_response(fd, resp);
+        return;
+    }
+
+    rtp_session_start(&c->rtp);
+    c->state = RTSP_STATE_PLAYING;
+    bool changed = update_playing_count_locked();
+    uint32_t sid = c->session_id;
+    int playing = s_playing_clients;
+    xSemaphoreGive(s_rtsp.clients_mutex);
+
+    char resp[256];
+    snprintf(resp, sizeof(resp),
+             "RTSP/1.0 200 OK\r\n"
+             "CSeq: %d\r\n"
+             "Session: %08lx\r\n"
+             "\r\n",
+             cseq, (unsigned long)sid);
+    send_response(fd, resp);
+
+    notify_playing_changed(changed);
+    ESP_LOGI(TAG, "PLAY stream%d: session=%08lx, active clients=%d", c->stream_id,
+             (unsigned long)sid, playing);
+}
+
+static void __attribute__((noinline)) handle_teardown(rtsp_client_t* c, int fd, int cseq) {
+    xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
+    rtp_session_stop(&c->rtp);
+    c->state = RTSP_STATE_INIT;
+    bool changed = update_playing_count_locked();
+    int playing = s_playing_clients;
+    xSemaphoreGive(s_rtsp.clients_mutex);
+
+    char resp[256];
+    snprintf(resp, sizeof(resp),
+             "RTSP/1.0 200 OK\r\n"
+             "CSeq: %d\r\n\r\n",
+             cseq);
+    send_response(fd, resp);
+
+    notify_playing_changed(changed);
+    ESP_LOGI(TAG, "TEARDOWN: session ended (active clients=%d)", playing);
+}
+
+static void send_status(int fd, int cseq, uint32_t session_id, const char* status) {
+    char resp[256];
+    snprintf(resp, sizeof(resp),
+             "RTSP/1.0 %s\r\n"
+             "CSeq: %d\r\n"
+             "Session: %08lx\r\n"
+             "\r\n",
+             status, cseq, (unsigned long)session_id);
+    send_response(fd, resp);
+}
+
+static void __attribute__((noinline)) handle_get_parameter(rtsp_client_t* c, int fd, int cseq,
+                                                           char* request) {
+    if (!s_param_handlers.get_params) {
+        handle_keepalive(fd, cseq, c->session_id);
+        return;
+    }
+    uint8_t mask = parse_parameter_stream_mask(request);
+    if (mask == 0) {
+        send_status(fd, cseq, c->session_id, "404 Not Found");
+        return;
+    }
+    uint8_t stream = (mask & (1U << RTSP_STREAM_MAIN)) ? RTSP_STREAM_MAIN : RTSP_STREAM_SUB;
+    video_rtsp_enc_params_t params = {0};
+    if (s_param_handlers.get_params(stream, &params) != ESP_OK) {
+        send_status(fd, cseq, c->session_id, "503 Service Unavailable");
+        return;
+    }
+
+    char body[256];
+    int body_len = rtsp_params_format(&params, stream, body, sizeof(body));
+    if (body_len <= 0) {
+        send_status(fd, cseq, c->session_id, "500 Internal Server Error");
+        return;
+    }
+    char resp[512];
+    int resp_len = snprintf(resp, sizeof(resp),
+                            "RTSP/1.0 200 OK\r\n"
+                            "CSeq: %d\r\n"
+                            "Session: %08lx\r\n"
+                            "Content-Type: text/parameters\r\n"
+                            "Content-Length: %d\r\n"
+                            "\r\n"
+                            "%s",
+                            cseq, (unsigned long)c->session_id, body_len, body);
+    if (resp_len > 0) {
+        send_response(fd, resp);
+    }
+}
+
+static void __attribute__((noinline)) handle_set_parameter(rtsp_client_t* c, int fd, int cseq,
+                                                           char* request) {
+#if !CONFIG_RTSP_ENABLE_PARAM_CONTROL
+    (void)request;
+    send_status(fd, cseq, c->session_id, "405 Method Not Allowed");
+    return;
+#else
+    uint8_t stream_mask = parse_parameter_stream_mask(request);
+    if (stream_mask == 0) {
+        send_status(fd, cseq, c->session_id, "404 Not Found");
+        return;
+    }
+    char* body = get_request_body(request);
+    if (!body || !s_param_handlers.set_params) {
+        /* VLC/live555 use empty SET_PARAMETER as session keepalive. */
+        handle_keepalive(fd, cseq, c->session_id);
+        return;
+    }
+
+    video_rtsp_param_update_t upd = {0};
+    char* line = body;
+    while (line && *line) {
+        char* eol = strpbrk(line, "\r\n");
+        if (eol) {
+            *eol = '\0';
+        }
+        rtsp_param_status_t st = rtsp_params_parse_line(line, stream_mask, &upd);
+        if (st == RTSP_PARAM_BAD_REQUEST) {
+            send_status(fd, cseq, c->session_id, "400 Bad Request");
+            return;
+        }
+        if (st == RTSP_PARAM_NOT_IMPLEMENTED) {
+            send_status(fd, cseq, c->session_id, "501 Not Implemented");
+            return;
+        }
+        line = eol ? (eol + 1 + (eol[1] == '\n' ? 1 : 0)) : NULL;
+        if (line && *line == '\0') {
+            break;
+        }
+    }
+
+    if (upd.mask[0] == 0 && upd.mask[1] == 0 && !upd.force_idr) {
+        handle_keepalive(fd, cseq, c->session_id);
+        return;
+    }
+
+    if (upd.force_idr && s_param_handlers.force_idr) {
+        esp_err_t err = s_param_handlers.force_idr();
+        if (err == ESP_ERR_INVALID_STATE) {
+            send_status(fd, cseq, c->session_id, "503 Service Unavailable");
+            return;
+        }
+    }
+
+    for (int i = 0; i < VIDEO_RTSP_STREAM_COUNT; i++) {
+        if (upd.mask[i] == 0) {
+            continue;
+        }
+        video_rtsp_enc_params_t params = {0};
+        esp_err_t err = s_param_handlers.get_params(i, &params);
+        if (err == ESP_ERR_INVALID_STATE) {
+            send_status(fd, cseq, c->session_id, "503 Service Unavailable");
+            return;
+        }
+        if (err != ESP_OK) {
+            send_status(fd, cseq, c->session_id, "500 Internal Server Error");
+            return;
+        }
+        if (upd.mask[i] & VIDEO_RTSP_FIELD_BITRATE) {
+            params.bitrate = upd.stream[i].bitrate;
+        }
+        if (upd.mask[i] & VIDEO_RTSP_FIELD_FPS) {
+            params.fps = upd.stream[i].fps;
+        }
+        if (upd.mask[i] & VIDEO_RTSP_FIELD_GOP) {
+            params.gop = upd.stream[i].gop;
+        }
+        err = s_param_handlers.set_params(i, &params, true);
+        if (err == ESP_ERR_INVALID_STATE) {
+            send_status(fd, cseq, c->session_id, "503 Service Unavailable");
+            return;
+        }
+        if (err == ESP_ERR_NOT_SUPPORTED) {
+            send_status(fd, cseq, c->session_id, "501 Not Implemented");
+            return;
+        }
+        if (err != ESP_OK) {
+            send_status(fd, cseq, c->session_id, "400 Bad Request");
+            return;
+        }
+    }
+
+    handle_keepalive(fd, cseq, c->session_id);
+#endif
+}
+
+/* ---- RTSP control task (one task per client) ---------------------------- */
+
+static void rtsp_client_task(void* arg) {
+    rtsp_client_t* c = (rtsp_client_t*)arg;
+    int client_fd = c->client_fd;
+    struct sockaddr_in client_addr = c->peer;
+    char* buf = heap_caps_malloc(RTSP_BUF_SIZE + 1, MALLOC_CAP_SPIRAM);
+    if (!buf) {
+        ESP_LOGE(TAG, "Request buffer alloc failed");
+        xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
+        c->state = RTSP_STATE_INIT;
+        c->client_fd = -1;
+        c->in_use = false;
+        (void)update_playing_count_locked();
+        xSemaphoreGive(s_rtsp.clients_mutex);
+        close(client_fd);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(
+        TAG, "Client connected from %d.%d.%d.%d:%d", ((uint8_t*)&client_addr.sin_addr.s_addr)[0],
+        ((uint8_t*)&client_addr.sin_addr.s_addr)[1], ((uint8_t*)&client_addr.sin_addr.s_addr)[2],
+        ((uint8_t*)&client_addr.sin_addr.s_addr)[3], ntohs(client_addr.sin_port));
+
+    /* Control-channel recv timeout. During PLAY the RTSP control channel
+     * is idle (media flows over RTP/UDP). VLC/LIVE555 sends GET_PARAMETER
+     * heartbeats only on some builds/configs, so a short 60s timeout kills
+     * perfectly healthy streams. Use a generous 5 min timeout: it still
+     * reclaims genuinely dead peers (e.g. laptop sleeps) without dropping
+     * active sessions. */
+    struct timeval tv = {.tv_sec = 300, .tv_usec = 0};
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    /* Accumulate partial TCP segments until a full RTSP request
+     * (\r\n\r\n terminator) arrives. TCP may split the request header
+     * across multiple segments; parsing a partial buffer causes the
+     * CSeq to be missing and the method to be unrecognized (405). */
+    size_t buf_used = 0;
+    while (1) {
+        int n = recv(client_fd, buf + buf_used, RTSP_BUF_SIZE - 1 - buf_used, 0);
+        if (n <= 0) {
+            if (n == 0) {
+                ESP_LOGI(TAG, "Client disconnected");
+            } else {
+                ESP_LOGW(TAG, "recv error: %d", errno);
+            }
+            break;
+        }
+        buf_used += n;
+        buf[buf_used] = '\0';
+
+        /* Wait for the full header (double CRLF) before parsing. */
+        if (!strstr(buf, "\r\n\r\n")) {
+            continue;
+        }
+
+        int cseq = rtsp_get_cseq(buf);
+        ESP_LOGI(TAG, "RTSP request (%d bytes, CSeq=%d): %.120s", buf_used, cseq, buf);
+
+        if (strncmp(buf, "OPTIONS", 7) == 0) {
+            handle_options(client_fd, cseq);
+        } else if (strncmp(buf, "DESCRIBE", 8) == 0) {
+            size_t uri_len = 0;
+            const char* uri = get_request_uri(buf, &uri_len);
+            int sid = uri ? parse_stream_uri(uri, uri_len) : -1;
+            if (sid >= 0) {
+                c->stream_id = sid;
+            }
+            handle_describe(client_fd, cseq, buf);
+        } else if (strncmp(buf, "SETUP", 5) == 0) {
+            handle_setup(c, client_fd, cseq, buf, &client_addr);
+        } else if (strncmp(buf, "PLAY", 4) == 0) {
+            handle_play(c, client_fd, cseq);
+        } else if (strncmp(buf, "GET_PARAMETER", 13) == 0) {
+            handle_get_parameter(c, client_fd, cseq, buf);
+        } else if (strncmp(buf, "SET_PARAMETER", 13) == 0) {
+            handle_set_parameter(c, client_fd, cseq, buf);
+        } else if (strncmp(buf, "TEARDOWN", 8) == 0) {
+            handle_teardown(c, client_fd, cseq);
+            break;
+        } else {
+            char resp[256];
+            snprintf(resp, sizeof(resp),
+                     "RTSP/1.0 405 Method Not Allowed\r\n"
+                     "CSeq: %d\r\n\r\n",
+                     cseq);
+            send_response(client_fd, resp);
+        }
+
+        /* Reset buffer for the next RTSP request on this connection. */
+        buf_used = 0;
+    }
+
+    /* Clean up on disconnect */
+    xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
+    c->state = RTSP_STATE_INIT;
+    if (c->rtp.sock_fd >= 0) {
+        rtp_session_close(&c->rtp);
+        c->rtp.sock_fd = -1;
+    }
+    c->client_fd = -1;
+    c->in_use = false;
+    bool changed = update_playing_count_locked();
+    xSemaphoreGive(s_rtsp.clients_mutex);
+
+    notify_playing_changed(changed);
+    heap_caps_free(buf);
+    close(client_fd);
+    vTaskDelete(NULL);
+}
+
+static void rtsp_server_task(void* arg) {
+    (void)arg;
+    int listen_fd = -1;
+
+    /* Retry socket/bind/listen forever instead of exiting: the interface
+     * may not be fully ready on the first attempt (DHCP rebind, link flap).
+     * Each failure backs off briefly so we do not spin. */
+    while (listen_fd < 0) {
+        listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listen_fd < 0) {
+            ESP_LOGW(TAG, "Socket create failed: errno %d, retrying in 1s", errno);
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        int opt = 1;
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        struct sockaddr_in server_addr = {
+            .sin_family = AF_INET,
+            .sin_addr.s_addr = htonl(INADDR_ANY),
+            .sin_port = htons(RTSP_PORT),
+        };
+
+        if (bind(listen_fd, (struct sockaddr*)&server_addr, sizeof(server_addr)) < 0) {
+            ESP_LOGW(TAG, "Bind failed: errno %d, retrying in 1s", errno);
+            close(listen_fd);
+            listen_fd = -1;
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        if (listen(listen_fd, RTSP_MAX_CLIENTS) < 0) {
+            ESP_LOGW(TAG, "Listen failed: errno %d, retrying in 1s", errno);
+            close(listen_fd);
+            listen_fd = -1;
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+    }
+
+    ESP_LOGI(TAG, "RTSP server listening on port %d (max %d clients)", RTSP_PORT, RTSP_MAX_CLIENTS);
+
+    /* Use a short accept timeout so we can log periodic "waiting" state
+     * and detect dead connections. ESP-Hosted remote sockets need this
+     * because blocking accept() does not always wake reliably. */
+    struct timeval accept_tv = { .tv_sec = 2, .tv_usec = 0 };
+
+    while (1) {
+        struct sockaddr_in client_addr;
+        socklen_t addr_len = sizeof(client_addr);
+
+        /* Apply timeout before each accept so the loop stays responsive. */
+        setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &accept_tv, sizeof(accept_tv));
+
+        int client_fd = accept(listen_fd, (struct sockaddr*)&client_addr, &addr_len);
+        if (client_fd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                /* Timeout: no client connected in this 2s window.
+                 * Log periodically (every ~10s) so we know the task is alive. */
+                static int wait_count = 0;
+                if (++wait_count % 5 == 0) {
+                    ESP_LOGI(TAG, "Still waiting for client (no connection in %d x 2s)", wait_count);
+                }
+            } else {
+                ESP_LOGW(TAG, "Accept failed: errno %d", errno);
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            }
+            continue;
+        }
+
+        ESP_LOGI(TAG, "TCP connection accepted from %d.%d.%d.%d:%d",
+                 ((uint8_t*)&client_addr.sin_addr.s_addr)[0],
+                 ((uint8_t*)&client_addr.sin_addr.s_addr)[1],
+                 ((uint8_t*)&client_addr.sin_addr.s_addr)[2],
+                 ((uint8_t*)&client_addr.sin_addr.s_addr)[3],
+                 ntohs(client_addr.sin_port));
+
+        rtsp_client_t* c = NULL;
+        xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
+        for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
+            if (!s_rtsp.clients[i].in_use) {
+                c = &s_rtsp.clients[i];
+                memset(c, 0, sizeof(*c));
+                c->rtp.sock_fd = -1;
+                c->client_fd = client_fd;
+                c->peer = client_addr;
+                c->state = RTSP_STATE_INIT;
+                c->stream_id = -1;
+                c->in_use = true;
+                break;
+            }
+        }
+        xSemaphoreGive(s_rtsp.clients_mutex);
+
+        if (!c) {
+            ESP_LOGW(TAG, "Max clients (%d) reached, rejecting connection", RTSP_MAX_CLIENTS);
+            close(client_fd);
+            continue;
+        }
+
+        if (xTaskCreate(rtsp_client_task, "rtsp_client", RTSP_CLIENT_STACK_SIZE, c, RTSP_TASK_PRIO,
+                        NULL) != pdPASS) {
+            ESP_LOGE(TAG, "Client task create failed");
+            xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
+            c->in_use = false;
+            c->client_fd = -1;
+            c->rtp.sock_fd = -1;
+            xSemaphoreGive(s_rtsp.clients_mutex);
+            close(client_fd);
+        }
+    }
+}
+
+/* ---- Public API --------------------------------------------------------- */
+
+esp_err_t rtsp_server_start(rtsp_playing_changed_cb on_playing_changed,
+                            const rtsp_param_handlers_t* param_handlers, void* ctx) {
+    memset(&s_rtsp, 0, sizeof(s_rtsp));
+    for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
+        s_rtsp.clients[i].rtp.sock_fd = -1;
+        s_rtsp.clients[i].client_fd = -1;
+        s_rtsp.clients[i].state = RTSP_STATE_INIT;
+        s_rtsp.clients[i].stream_id = -1;
+    }
+    s_playing_clients = 0;
+    s_on_playing_changed = on_playing_changed;
+    s_param_handlers = param_handlers ? *param_handlers : (rtsp_param_handlers_t){0};
+    s_on_playing_ctx = ctx;
+    s_listen_task = NULL;
+
+    s_rtsp.clients_mutex = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(s_rtsp.clients_mutex, ESP_ERR_NO_MEM, TAG, "Mutex create failed");
+
+    ESP_LOGI(TAG,
+             "RTSP server state initialized (port %d, max %d clients); "
+             "call rtsp_server_listen() after network is up",
+             RTSP_PORT, RTSP_MAX_CLIENTS);
+    return ESP_OK;
+}
+
+esp_err_t rtsp_server_listen(void) {
+    if (!s_rtsp.clients_mutex) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Already running? */
+    xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
+    bool already = (s_listen_task != NULL);
+    xSemaphoreGive(s_rtsp.clients_mutex);
+    if (already) {
+        return ESP_OK;
+    }
+
+    BaseType_t ret = xTaskCreate(rtsp_server_task, "rtsp_server", RTSP_STACK_SIZE, NULL,
+                                 RTSP_TASK_PRIO, &s_listen_task);
+    if (ret != pdPASS) {
+        s_listen_task = NULL;
+        ESP_LOGE(TAG, "RTSP server task create failed");
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}

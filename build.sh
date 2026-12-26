@@ -95,8 +95,9 @@ XiaoZhi 固件便捷构建脚本（默认 ESP-IDF v6.1.1，默认板子：微雪
   ./build.sh [build] [board] [variant] [选项...]
                                            直接 ./build.sh 即构建默认板子；任意未知参数都会被当作 build 的参数
   ./build.sh list [--json]                 列出所有支持的板子与变体
-  ./build.sh flash [idf.py 选项...]        烧录到设备（可追加 monitor）
-  ./build.sh monitor [idf.py 选项...]      串口监视
+  ./build.sh flash [monitor] [-p /dev/ttyUSBx]
+                                           烧录到设备；带 monitor 则烧录后自动启动 espflash 监控
+  ./build.sh monitor [-p /dev/ttyUSBx]     串口监视（espflash）
   ./build.sh menuconfig                     图形化配置
   ./build.sh clean                         完全清理（idf.py fullclean）
   ./build.sh shell                         进入已激活 ESP-IDF 的子 shell
@@ -201,13 +202,18 @@ case "$cmd" in
         fi
         # 自动探测串口：--port 指定优先，否则扫描 /dev/ttyACM* /dev/ttyUSB*
         port=""
-        if [ $# -gt 0 ] && [[ "$1" == "-p" || "$1" == "--port" ]]; then
-            port="$2"
-            shift 2
-        elif [ $# -gt 0 ] && [[ "$1" == --port=* ]]; then
-            port="${1#--port=}"
+        monitor_after=false
+        # 逐参数解析，跳过 -p/--port 及其值
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -p|--port) port="$2"; shift ;;
+                --port=*) port="${1#--port=}" ;;
+                monitor) monitor_after=true ;;
+            esac
             shift
-        else
+        done
+        # 如果没显式指定 port，自动探测
+        if [ -z "$port" ]; then
             for d in /dev/ttyACM0 /dev/ttyUSB0 /dev/ttyACM* /dev/ttyUSB*; do
                 [ -e "$d" ] && port="$d" && break
             done
@@ -221,12 +227,35 @@ case "$cmd" in
         ( cd build && python -m esptool --chip esp32p4 -p "$port" -b 460800 \
             --before default-reset --after hard-reset \
             write-flash @flash_args )
+        # 烧录完成后如果带了 monitor 参数，用 espflash 启动监控
+        if $monitor_after; then
+            echo "[INFO] 启动 espflash monitor ..."
+            exec espflash monitor --port "$port" --baud 115200
+        fi
         ;;
 
     monitor)
         shift
         activate_idf
-        idf.py monitor "$@"
+        # 自动探测串口
+        port=""
+        if [ $# -gt 0 ] && [[ "$1" == "-p" || "$1" == "--port" ]]; then
+            port="$2"
+            shift 2
+        elif [ $# -gt 0 ] && [[ "$1" == --port=* ]]; then
+            port="${1#--port=}"
+            shift
+        else
+            for d in /dev/ttyACM0 /dev/ttyUSB0 /dev/ttyACM* /dev/ttyUSB*; do
+                [ -e "$d" ] && port="$d" && break
+            done
+        fi
+        if [ -z "$port" ]; then
+            echo "[ERROR] 未发现串口设备，请用 ./build.sh monitor -p /dev/ttyUSBx 指定" >&2
+            exit 1
+        fi
+        echo "[INFO] espflash monitor: $port"
+        exec espflash monitor --port "$port" --baud 115200 "$@"
         ;;
 
     menuconfig)

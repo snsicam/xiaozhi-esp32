@@ -1164,6 +1164,13 @@ if(CONFIG_IDF_TARGET_ESP32S31)
     list(APPEND SOURCES "boards/common/esp_video.cc")
 endif()
 
+# RTSP dual-stream video (ESP32-P4 rev v3.1+ only)
+if(CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO)
+    file(GLOB VIDEO_RTSP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/video_rtsp/*.c")
+    list(APPEND SOURCES ${VIDEO_RTSP_SOURCES})
+    list(APPEND INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/video_rtsp")
+endif()
+
 if(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_C5_TOUCH_LCD_3_5)
     list(APPEND SOURCES "boards/common/esp_video.cc")
 endif()

@@ -26,6 +26,10 @@
 #include "mcp_server.h"
 #include "system_info.h"
 
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+#include "video_rtsp.h"
+#endif
+
 #ifdef CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
 #undef LOG_LOCAL_LEVEL
 #define LOG_LOCAL_LEVEL MAX(CONFIG_LOG_DEFAULT_LEVEL, ESP_LOG_DEBUG)
@@ -365,19 +369,38 @@ EspVideo::EspVideo(const esp_video_init_config_t& config,
                 struct v4l2_buffer buf = {};
                 buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
                 buf.memory = V4L2_MEMORY_MMAP;
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+                video_rtsp_camera_lock();
+                if (self->suspended_) {
+                    video_rtsp_camera_unlock();
+                    break;
+                }
+#endif
                 if (ioctl(self->video_fd_, VIDIOC_DQBUF, &buf) != 0) {
                     ESP_LOGE(TAG, "VIDIOC_DQBUF failed during init");
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+                    video_rtsp_camera_unlock();
+#endif
                     vTaskDelay(10 / portTICK_PERIOD_MS);
                     continue;
                 }
                 if (ioctl(self->video_fd_, VIDIOC_QBUF, &buf) != 0) {
                     ESP_LOGE(TAG, "VIDIOC_QBUF failed during init");
                 }
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+                video_rtsp_camera_unlock();
+#endif
                 capture_count++;
             }
             ESP_LOGI(TAG, "Camera init success, captured %d frames in %lums", capture_count,
                      (unsigned long)((xTaskGetTickCount() - start) * portTICK_PERIOD_MS));
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+            if (!self->suspended_) {
+                self->streaming_on_ = true;
+            }
+#else
             self->streaming_on_ = true;
+#endif
             vTaskDelete(NULL);
         },
         "CameraInitTask", 4096, this, 5, nullptr);
@@ -436,6 +459,50 @@ EspVideo::~EspVideo() {
     sensor_format_ = 0;
     esp_video_deinit();
 }
+
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+// Both methods are invoked with video_rtsp_camera_lock() held by the arbiter.
+bool EspVideo::Suspend() {
+    if (video_fd_ < 0) {
+        return false;
+    }
+    suspended_ = true;
+    if (streaming_on_) {
+        int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if (ioctl(video_fd_, VIDIOC_STREAMOFF, &type) != 0) {
+            suspended_ = false;
+            ESP_LOGE(TAG, "VIDIOC_STREAMOFF failed during RTSP handoff");
+            return false;
+        }
+        streaming_on_ = false;
+    }
+    return true;
+}
+
+bool EspVideo::Resume() {
+    if (!suspended_ || video_fd_ < 0) {
+        return false;
+    }
+    for (size_t i = 0; i < mmap_buffers_.size(); i++) {
+        struct v4l2_buffer buf = {};
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = i;
+        if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {
+            ESP_LOGE(TAG, "VIDIOC_QBUF failed during RTSP handoff");
+            return false;
+        }
+    }
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(video_fd_, VIDIOC_STREAMON, &type) != 0) {
+        ESP_LOGE(TAG, "VIDIOC_STREAMON failed during RTSP handoff");
+        return false;
+    }
+    suspended_ = false;
+    streaming_on_ = true;
+    return true;
+}
+#endif  // CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
 
 void EspVideo::SetExplainUrl(const std::string& url, const std::string& token) {
     explain_url_ = url;

@@ -30,6 +30,83 @@
 #include <driver/i2c_master.h>
 #include <esp_lvgl_port.h>
 #include "esp_lcd_touch_gt911.h"
+
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+#include "video_rtsp.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+
+// Serializes vision-question-answering Capture() with RTSP camera ownership.
+class ArbitratedCamera : public Camera {
+public:
+    explicit ArbitratedCamera(EspVideo* inner) : inner_(inner) {}
+
+    void SetExplainUrl(const std::string& url, const std::string& token) override {
+        inner_->SetExplainUrl(url, token);
+    }
+    bool Capture() override {
+        video_rtsp_camera_lock();
+        bool ok = inner_->Capture();
+        video_rtsp_camera_unlock();
+        return ok;
+    }
+    bool SetHMirror(bool enabled) override { return inner_->SetHMirror(enabled); }
+    bool SetVFlip(bool enabled) override { return inner_->SetVFlip(enabled); }
+    std::expected<std::string, std::string> Explain(const std::string& question) override {
+        return inner_->Explain(question);
+    }
+    std::expected<std::string, std::string> Explain(const std::string& question,
+                                                    const std::string& url,
+                                                    const std::string& token) override {
+        return inner_->Explain(question, url, token);
+    }
+
+    static esp_err_t Suspend(void* ctx) {
+        auto* self = static_cast<ArbitratedCamera*>(ctx);
+        return self->inner_->Suspend() ? ESP_OK : ESP_FAIL;
+    }
+    static esp_err_t Resume(void* ctx) {
+        auto* self = static_cast<ArbitratedCamera*>(ctx);
+        return self->inner_->Resume() ? ESP_OK : ESP_FAIL;
+    }
+
+private:
+    EspVideo* inner_;
+};
+
+/* Starts the RTSP TCP listener. Triggered by got-ip event; safe because
+ * esp_netif_init() + esp_event_loop_create_default() run inside
+ * WifiManager::Initialize() before any got-ip event fires. */
+static void OnRtspGotIp(void* /*arg*/, esp_event_base_t /*base*/,
+                        int32_t /*event_id*/, void* /*event_data*/) {
+    esp_err_t err = video_rtsp_on_network_ready();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW("WaveshareEsp32p4nano", "video_rtsp_on_network_ready: %s",
+                 esp_err_to_name(err));
+    }
+}
+
+/* Registers the got-ip handler. Polls until the default event loop exists
+ * (created by WifiManager::Initialize() / EthernetBoard::StartNetwork()),
+ * then subscribes to WiFi STA and Ethernet got-ip events. */
+static void RtspEventRegisterTask(void* /*arg*/) {
+    for (int attempt = 0; attempt < 120; attempt++) {  // up to 60s
+        esp_err_t err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                  OnRtspGotIp, nullptr);
+        if (err == ESP_ERR_INVALID_STATE) {
+            /* Default loop not created yet; wait and retry. */
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        /* Loop exists (or already registered). Also subscribe to Ethernet. */
+        esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP,
+                                  OnRtspGotIp, nullptr);
+        break;
+    }
+    vTaskDelete(nullptr);
+}
+#endif  // CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+
 #define TAG "WaveshareEsp32p4nano"
 
 // 预置默认 WiFi（仅当 NVS 中无任何已保存 SSID 时写入一次，避免覆盖配网结果）。
@@ -86,6 +163,9 @@ private:
     Button boot_button_;
     LcdDisplay *display__ = nullptr;
     EspVideo* camera_ = nullptr;
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+    ArbitratedCamera* arbitrated_camera_ = nullptr;
+#endif
     CustomBacklight *backlight_ = nullptr;
 
     void InitializeCodecI2c() {
@@ -287,6 +367,20 @@ public:
         InitializeTouch();
 #endif
         InitializeCamera();
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+        arbitrated_camera_ = new ArbitratedCamera(camera_);
+        video_rtsp_set_camera_arbiter(ArbitratedCamera::Suspend,
+                                      ArbitratedCamera::Resume,
+                                      arbitrated_camera_);
+        if (video_rtsp_start(codec_i2c_bus_) != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to start RTSP video");
+        }
+        /* Periodic CPU usage report for tuning the dual-stream pipeline. */
+        video_rtsp_perf_monitor_start();
+        /* Register got-ip handler so the RTSP listener starts only after
+         * esp_netif_init() + tcpip mbox are ready (WifiManager::Initialize). */
+        xTaskCreate(RtspEventRegisterTask, "rtsp_evt_reg", 4096, nullptr, 5, nullptr);
+#endif
         InitializeButtons();
 #if !CONFIG_XIAOZHI_NETWORK_ETHERNET
         InitializeDefaultWifi();
@@ -321,7 +415,11 @@ public:
     }
 
     virtual Camera* GetCamera() override {
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+        return arbitrated_camera_;
+#else
         return camera_;
+#endif
     }
 
     virtual Backlight *GetBacklight() override {

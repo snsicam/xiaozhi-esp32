@@ -44,6 +44,9 @@ private:
 #endif  // CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
     int video_fd_ = -1;
     bool streaming_on_ = false;
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+    bool suspended_ = false;
+#endif
     struct MmapBuffer {
         void* start = nullptr;
         size_t length = 0;
@@ -61,6 +64,11 @@ public:
 
     virtual void SetExplainUrl(const std::string& url, const std::string& token);
     virtual bool Capture();
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+    // Suspend/resume /dev/video0 streaming while RTSP owns the camera.
+    bool Suspend();
+    bool Resume();
+#endif
     // 翻转控制函数
     virtual bool SetHMirror(bool enabled) override;
     virtual bool SetVFlip(bool enabled) override;

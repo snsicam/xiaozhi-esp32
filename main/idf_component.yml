@@ -51,6 +51,10 @@ dependencies:
     version: ^2.1.7
     rules:
     - if: target in [esp32s3]
+  espressif/esp_h264:
+    version: "1.5.2"
+    rules:
+    - if: target == esp32p4
   espressif/esp_video:
     version: ^2.4.1
     rules:

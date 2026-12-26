@@ -1268,3 +1268,83 @@ menu "TAIJIPAI_S3_CONFIG"
 endmenu
 
 endmenu
+
+menu "RTSP Video Streaming"
+    depends on IDF_TARGET_ESP32P4 && ESP32P4_REV_MIN_301
+
+    config XIAOZHI_ENABLE_RTSP_VIDEO
+        bool "Enable H.264 over RTSP dual-stream video"
+        default n
+        help
+            Enable OV5647 RAW10 1280x960 capture, PPA SRM downscale to 640x480,
+            dual hardware H.264 encoding and RTSP 1.0 server on TCP 554 with
+            /ch0/stream0 (main) and /ch0/stream1 (sub) URLs.
+
+    if XIAOZHI_ENABLE_RTSP_VIDEO
+
+    config RTSP_PORT
+        int "RTSP TCP port"
+        default 554
+        range 1 65535
+
+    config RTSP_CAMERA_WIDTH
+        int "Main stream capture width"
+        default 1280
+        range 80 1920
+
+    config RTSP_CAMERA_HEIGHT
+        int "Main stream capture height"
+        default 960
+        range 80 1920
+
+    config RTSP_H264_BITRATE
+        int "Main stream H.264 target bitrate (bps)"
+        default 4000000
+        range 500000 20000000
+
+    config RTSP_H264_I_PERIOD
+        int "H.264 GOP (shared by both streams)"
+        default 10
+        range 1 120
+
+    config RTSP_H264_MIN_QP
+        int "Main stream minimum QP"
+        default 20
+        range 0 51
+
+    config RTSP_H264_MAX_QP
+        int "Main stream maximum QP"
+        default 38
+        range 0 51
+
+    config RTSP_SUB_STREAM_WIDTH
+        int "Sub stream width (PPA SRM 0.5x scale)"
+        default 640
+        range 80 1920
+
+    config RTSP_SUB_STREAM_HEIGHT
+        int "Sub stream height (PPA SRM 0.5x scale)"
+        default 480
+        range 80 1920
+
+    config RTSP_SUB_STREAM_BITRATE
+        int "Sub stream H.264 target bitrate (bps)"
+        default 2000000
+        range 500000 20000000
+
+    config RTSP_SUB_STREAM_MIN_QP
+        int "Sub stream minimum QP"
+        default 26
+        range 0 51
+
+    config RTSP_SUB_STREAM_MAX_QP
+        int "Sub stream maximum QP"
+        default 40
+        range 0 51
+
+    config RTSP_ENABLE_PARAM_CONTROL
+        bool "Allow runtime encoder parameter control via RTSP SET_PARAMETER"
+        default y
+
+    endif
+endmenu
