@@ -3,10 +3,10 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * RTSP dual-stream video pipeline:
+ * RTSP video pipeline:
  *   /dev/video0 (YUV420 1280x960)
- *     -> PPA SRM hardware scale 0.5x (640x480)
- *     -> dual hardware H.264 process_one(0), process_one(1)
+ *     -> [sub enabled] PPA SRM hardware scale 0.5x (640x480)
+ *     -> hardware H.264 single or dual encoder
  *     -> rtsp_server_broadcast_h264(stream)
  *
  * The pipeline runs only while at least one RTSP client is PLAYING.
@@ -49,18 +49,24 @@ static video_rtsp_camera_arbiter_cb s_arbiter_resume;
 static void* s_arbiter_ctx;
 
 static camera_ctx_t s_camera;
-static ppa_scaler_handle_t s_scaler;
 static dual_encoder_t s_encoder;
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+static ppa_scaler_handle_t s_scaler;
+#endif
+static QueueHandle_t s_enc_q;
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
 static uint8_t* s_sub_buf[PIPELINE_SLOTS];
 static uint32_t s_sub_buf_len[PIPELINE_SLOTS];
 static QueueHandle_t s_ppa_q;
-static QueueHandle_t s_enc_q;
+#endif
 
 static volatile bool s_pipeline_run;
 static bool s_started;
 static TaskHandle_t s_cap_task;
-static TaskHandle_t s_ppa_task;
 static TaskHandle_t s_enc_task;
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+static TaskHandle_t s_ppa_task;
+#endif
 
 /* Pipeline task stacks live in PSRAM (via xTaskCreateStatic) to keep the
  * precious internal SRAM free for the audio engine, lwIP and RPC tasks.
@@ -68,23 +74,29 @@ static TaskHandle_t s_enc_task;
  * so PSRAM stack access overhead is acceptable. Mirrors the wake-word and
  * AFE engine pattern already used in this project. */
 static StackType_t* s_cap_stack;
-static StackType_t* s_ppa_stack;
 static StackType_t* s_enc_stack;
 static StaticTask_t s_cap_tcb;
-static StaticTask_t s_ppa_tcb;
 static StaticTask_t s_enc_tcb;
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+static StackType_t* s_ppa_stack;
+static StaticTask_t s_ppa_tcb;
+#endif
 
 static BaseType_t alloc_pipeline_stacks(void) {
     if (!s_cap_stack) {
         s_cap_stack = heap_caps_malloc(PIPELINE_STACK * sizeof(StackType_t), MALLOC_CAP_SPIRAM);
     }
-    if (!s_ppa_stack) {
-        s_ppa_stack = heap_caps_malloc(PIPELINE_STACK * sizeof(StackType_t), MALLOC_CAP_SPIRAM);
-    }
     if (!s_enc_stack) {
         s_enc_stack = heap_caps_malloc(PIPELINE_STACK * sizeof(StackType_t), MALLOC_CAP_SPIRAM);
     }
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+    if (!s_ppa_stack) {
+        s_ppa_stack = heap_caps_malloc(PIPELINE_STACK * sizeof(StackType_t), MALLOC_CAP_SPIRAM);
+    }
     return (s_cap_stack && s_ppa_stack && s_enc_stack) ? pdPASS : pdFAIL;
+#else
+    return (s_cap_stack && s_enc_stack) ? pdPASS : pdFAIL;
+#endif
 }
 
 void video_rtsp_camera_lock(void) {
@@ -117,6 +129,7 @@ static void build_encoder_config(dual_encoder_config_t* cfg) {
         .qp_min = s_params[VIDEO_RTSP_STREAM_MAIN].qp_min,
         .qp_max = s_params[VIDEO_RTSP_STREAM_MAIN].qp_max,
     };
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     cfg->stream[VIDEO_RTSP_STREAM_SUB] = (dual_encoder_stream_cfg_t){
         .width = CONFIG_RTSP_SUB_STREAM_WIDTH,
         .height = CONFIG_RTSP_SUB_STREAM_HEIGHT,
@@ -126,6 +139,7 @@ static void build_encoder_config(dual_encoder_config_t* cfg) {
         .qp_min = s_params[VIDEO_RTSP_STREAM_SUB].qp_min,
         .qp_max = s_params[VIDEO_RTSP_STREAM_SUB].qp_max,
     };
+#endif
 }
 
 static TaskHandle_t create_pinned_static(TaskFunction_t fn, const char* name, StackType_t* stack,
@@ -161,7 +175,11 @@ static void capture_task(void* arg) {
             continue;
         }
         uint8_t slot = (uint8_t)buf_idx;
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
         if (xQueueSend(s_ppa_q, &slot, pdMS_TO_TICKS(50)) != pdTRUE) {
+#else
+        if (xQueueSend(s_enc_q, &slot, pdMS_TO_TICKS(50)) != pdTRUE) {
+#endif
             (void)camera_enqueue(&s_camera, buf_idx);
         }
     }
@@ -169,6 +187,7 @@ static void capture_task(void* arg) {
     vTaskDelete(NULL);
 }
 
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
 static void ppa_task(void* arg) {
     (void)arg;
     while (s_pipeline_run) {
@@ -191,6 +210,7 @@ static void ppa_task(void* arg) {
     s_ppa_task = NULL;
     vTaskDelete(NULL);
 }
+#endif
 
 static void encode_task(void* arg) {
     (void)arg;
@@ -211,10 +231,17 @@ static void encode_task(void* arg) {
         memset(&s_pending, 0, sizeof(s_pending));
         memcpy(params, s_params, sizeof(params));
         xSemaphoreGive(s_params_mutex);
-        if (pending.bitrate[0] || pending.bitrate[1] || pending.gop[0] || pending.gop[1] ||
-            pending.fps[0] || pending.fps[1] || pending.force_idr) {
+        if (pending.bitrate[0] || pending.gop[0] || pending.fps[0] || pending.force_idr
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+            || pending.bitrate[1] || pending.gop[1] || pending.fps[1]
+#endif
+        ) {
             (void)dual_encoder_apply_pending(&s_encoder, &pending, params);
-            if (pending.fps[0] || pending.fps[1]) {
+            if (pending.fps[0]
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+                || pending.fps[1]
+#endif
+            ) {
                 rtsp_server_set_fps(params[VIDEO_RTSP_STREAM_MAIN].fps);
             }
         }
@@ -225,22 +252,31 @@ static void encode_task(void* arg) {
 
         uint32_t len0 = 0, len1 = 0;
         esp_err_t ret = dual_encoder_encode_pair(&s_encoder, s_camera.cap_buffer[slot],
-                                                 s_sub_buf[slot], &len0, &len1);
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+                                                 s_sub_buf[slot],
+#else
+                                                 NULL,
+#endif
+                                                 &len0, &len1);
         (void)camera_enqueue(&s_camera, slot);
 
         if (ret != ESP_OK) {
             continue;
         }
-        const uint8_t *out0 = NULL, *out1 = NULL;
-        uint32_t cap0 = 0, cap1 = 0;
+        const uint8_t *out0 = NULL;
+        uint32_t cap0 = 0;
         dual_encoder_get_output(&s_encoder, VIDEO_RTSP_STREAM_MAIN, &out0, &cap0);
-        dual_encoder_get_output(&s_encoder, VIDEO_RTSP_STREAM_SUB, &out1, &cap1);
         if (len0 > 0) {
             rtsp_server_broadcast_h264(RTSP_STREAM_MAIN, out0, len0);
         }
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+        const uint8_t *out1 = NULL;
+        uint32_t cap1 = 0;
+        dual_encoder_get_output(&s_encoder, VIDEO_RTSP_STREAM_SUB, &out1, &cap1);
         if (len1 > 0) {
             rtsp_server_broadcast_h264(RTSP_STREAM_SUB, out1, len1);
         }
+#endif
     }
     s_enc_task = NULL;
     vTaskDelete(NULL);
@@ -250,7 +286,11 @@ static void encode_task(void* arg) {
 
 static void pipeline_start(void) {
     xSemaphoreTake(s_pipeline_mutex, portMAX_DELAY);
-    if (s_pipeline_run || !s_scaler) {
+    if (s_pipeline_run
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+        || !s_scaler
+#endif
+    ) {
         xSemaphoreGive(s_pipeline_mutex);
         return;
     }
@@ -316,7 +356,9 @@ static void pipeline_start(void) {
     s_pipeline_run = true;
     if (alloc_pipeline_stacks() != pdPASS ||
         !(s_cap_task = create_pinned_static(capture_task, "rtsp_cap", s_cap_stack, &s_cap_tcb, 1)) ||
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
         !(s_ppa_task = create_pinned_static(ppa_task, "rtsp_ppa", s_ppa_stack, &s_ppa_tcb, 1)) ||
+#endif
         !(s_enc_task = create_pinned_static(encode_task, "rtsp_enc", s_enc_stack, &s_enc_tcb, 0))) {
         ESP_LOGE(TAG, "pipeline task create failed");
         s_pipeline_run = false;
@@ -332,9 +374,14 @@ static void pipeline_start(void) {
         return;
     }
 
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     ESP_LOGI(TAG, "Dual-stream pipeline started (%dx%d + %dx%d @%ufps)", CONFIG_RTSP_CAMERA_WIDTH,
              CONFIG_RTSP_CAMERA_HEIGHT, CONFIG_RTSP_SUB_STREAM_WIDTH, CONFIG_RTSP_SUB_STREAM_HEIGHT,
              s_params[VIDEO_RTSP_STREAM_MAIN].fps);
+#else
+    ESP_LOGI(TAG, "Single-stream pipeline started (%dx%d @%ufps)", CONFIG_RTSP_CAMERA_WIDTH,
+             CONFIG_RTSP_CAMERA_HEIGHT, s_params[VIDEO_RTSP_STREAM_MAIN].fps);
+#endif
     xSemaphoreGive(s_pipeline_mutex);
 }
 
@@ -355,17 +402,23 @@ static void pipeline_stop(void) {
     }
     video_rtsp_camera_unlock();
 
-    while (s_cap_task || s_ppa_task || s_enc_task) {
+    while (s_cap_task
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+           || s_ppa_task
+#endif
+           || s_enc_task) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     uint8_t slot = 0;
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     while (xQueueReceive(s_ppa_q, &slot, 0) == pdTRUE) {
     }
+#endif
     while (xQueueReceive(s_enc_q, &slot, 0) == pdTRUE) {
     }
 
     dual_encoder_close(&s_encoder);
-    ESP_LOGI(TAG, "Dual-stream pipeline stopped");
+    ESP_LOGI(TAG, "RTSP pipeline stopped");
     xSemaphoreGive(s_pipeline_mutex);
 }
 
@@ -406,9 +459,11 @@ esp_err_t video_rtsp_set_params(uint8_t stream, const video_rtsp_enc_params_t* i
     if (gop_changed) {
         /* Dual hardware encoder shares one GOP across both streams. */
         s_params[VIDEO_RTSP_STREAM_MAIN].gop = in->gop;
-        s_params[VIDEO_RTSP_STREAM_SUB].gop = in->gop;
         s_pending.gop[VIDEO_RTSP_STREAM_MAIN] = true;
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+        s_params[VIDEO_RTSP_STREAM_SUB].gop = in->gop;
         s_pending.gop[VIDEO_RTSP_STREAM_SUB] = true;
+#endif
     }
     if (in->bitrate != old.bitrate) {
         s_pending.bitrate[stream] = true;
@@ -507,6 +562,7 @@ esp_err_t video_rtsp_start(i2c_master_bus_handle_t i2c_bus) {
     esp_err_t ret = camera_pipeline_init(i2c_bus);
     ESP_RETURN_ON_ERROR(ret, TAG, "camera_pipeline_init failed");
 
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     ppa_scaler_config_t scaler_cfg = {
         .src_width = CONFIG_RTSP_CAMERA_WIDTH,
         .src_height = CONFIG_RTSP_CAMERA_HEIGHT,
@@ -515,16 +571,20 @@ esp_err_t video_rtsp_start(i2c_master_bus_handle_t i2c_bus) {
     };
     ret = ppa_scaler_init(&scaler_cfg, &s_scaler);
     ESP_RETURN_ON_ERROR(ret, TAG, "ppa_scaler_init failed");
+#endif
 
     dual_encoder_config_t enc_cfg;
     build_encoder_config(&enc_cfg);
     ret = dual_encoder_init(&enc_cfg, &s_encoder);
     if (ret != ESP_OK) {
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
         ppa_scaler_deinit(s_scaler);
         s_scaler = NULL;
+#endif
         return ret;
     }
 
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     for (int i = 0; i < PIPELINE_SLOTS; i++) {
         uint32_t need =
             (uint32_t)CONFIG_RTSP_SUB_STREAM_WIDTH * CONFIG_RTSP_SUB_STREAM_HEIGHT * 3 / 2;
@@ -541,8 +601,13 @@ esp_err_t video_rtsp_start(i2c_master_bus_handle_t i2c_bus) {
     }
 
     s_ppa_q = xQueueCreate(PIPELINE_SLOTS, sizeof(uint8_t));
+#endif
     s_enc_q = xQueueCreate(PIPELINE_SLOTS, sizeof(uint8_t));
-    if (!s_ppa_q || !s_enc_q) {
+    if (!s_enc_q
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+        || !s_ppa_q
+#endif
+    ) {
         ret = ESP_ERR_NO_MEM;
         goto cleanup;
     }
@@ -561,13 +626,10 @@ esp_err_t video_rtsp_start(i2c_master_bus_handle_t i2c_bus) {
     return ESP_OK;
 
 cleanup:
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     if (s_ppa_q) {
         vQueueDelete(s_ppa_q);
         s_ppa_q = NULL;
-    }
-    if (s_enc_q) {
-        vQueueDelete(s_enc_q);
-        s_enc_q = NULL;
     }
     for (int i = 0; i < PIPELINE_SLOTS; i++) {
         if (s_sub_buf[i]) {
@@ -575,9 +637,16 @@ cleanup:
             s_sub_buf[i] = NULL;
         }
     }
+#endif
+    if (s_enc_q) {
+        vQueueDelete(s_enc_q);
+        s_enc_q = NULL;
+    }
     dual_encoder_deinit(&s_encoder);
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     ppa_scaler_deinit(s_scaler);
     s_scaler = NULL;
+#endif
     return ret;
 }
 

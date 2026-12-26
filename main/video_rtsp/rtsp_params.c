@@ -18,16 +18,22 @@ static const char *NVS_NAMESPACE = "rtsp_video";
 
 static const char *const s_keys[VIDEO_RTSP_STREAM_COUNT][5] = {
     { "main_bitrate", "main_gop", "main_fps", "main_qp_min", "main_qp_max" },
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     { "sub_bitrate",  "sub_gop",  "sub_fps",  "sub_qp_min",  "sub_qp_max"  },
+#endif
 };
 
 static const uint32_t s_width[VIDEO_RTSP_STREAM_COUNT] = {
     CONFIG_RTSP_CAMERA_WIDTH,
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     CONFIG_RTSP_SUB_STREAM_WIDTH,
+#endif
 };
 static const uint32_t s_height[VIDEO_RTSP_STREAM_COUNT] = {
     CONFIG_RTSP_CAMERA_HEIGHT,
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     CONFIG_RTSP_SUB_STREAM_HEIGHT,
+#endif
 };
 
 void video_rtsp_params_defaults(video_rtsp_enc_params_t params[VIDEO_RTSP_STREAM_COUNT])
@@ -39,6 +45,7 @@ void video_rtsp_params_defaults(video_rtsp_enc_params_t params[VIDEO_RTSP_STREAM
         .qp_min  = CONFIG_RTSP_H264_MIN_QP,
         .qp_max  = CONFIG_RTSP_H264_MAX_QP,
     };
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     params[VIDEO_RTSP_STREAM_SUB] = (video_rtsp_enc_params_t) {
         .bitrate = CONFIG_RTSP_SUB_STREAM_BITRATE,
         .gop     = CONFIG_RTSP_H264_I_PERIOD,
@@ -46,6 +53,7 @@ void video_rtsp_params_defaults(video_rtsp_enc_params_t params[VIDEO_RTSP_STREAM
         .qp_min  = CONFIG_RTSP_SUB_STREAM_MIN_QP,
         .qp_max  = CONFIG_RTSP_SUB_STREAM_MAX_QP,
     };
+#endif
 }
 
 bool video_rtsp_params_validate(const video_rtsp_enc_params_t *p)
@@ -239,7 +247,9 @@ rtsp_param_status_t rtsp_params_parse_line(const char *line, uint8_t stream_mask
     }
 
     /* GOP is shared by the dual hardware encoder; always update both streams. */
-    uint8_t mask = (field == VIDEO_RTSP_FIELD_GOP) ? 0x3 : stream_mask;
+    uint8_t mask = (field == VIDEO_RTSP_FIELD_GOP)
+                       ? (uint8_t)((1U << VIDEO_RTSP_STREAM_COUNT) - 1U)
+                       : stream_mask;
     for (int i = 0; i < VIDEO_RTSP_STREAM_COUNT; i++) {
         if ((mask & (1U << i)) == 0) {
             continue;

@@ -1290,12 +1290,12 @@ menu "RTSP Video Streaming"
     depends on IDF_TARGET_ESP32P4 && ESP32P4_REV_MIN_301
 
     config XIAOZHI_ENABLE_RTSP_VIDEO
-        bool "Enable H.264 over RTSP dual-stream video"
+        bool "Enable H.264 over RTSP video"
         default n
         help
-            Enable OV5647 RAW10 1280x960 capture, PPA SRM downscale to 640x480,
-            dual hardware H.264 encoding and RTSP 1.0 server on TCP 554 with
-            /ch0/stream0 (main) and /ch0/stream1 (sub) URLs.
+            Enable OV5647 RAW10 1280x960 capture, hardware H.264 encoding and
+            RTSP 1.0 server on TCP 554 with /ch0/stream0 (main) and,
+            when enabled, /ch0/stream1 (sub) URLs.
 
     if XIAOZHI_ENABLE_RTSP_VIDEO
 
@@ -1339,6 +1339,16 @@ menu "RTSP Video Streaming"
         default 38
         range 0 51
 
+    config RTSP_SUB_STREAM_ENABLE
+        bool "Enable sub stream (/ch0/stream1)"
+        default y
+        help
+            Disable to run main stream only: uses the single hardware H.264
+            encoder and skips PPA downscaling, sub frame buffers and the PPA
+            task, saving CPU and memory.
+
+    if RTSP_SUB_STREAM_ENABLE
+
     config RTSP_SUB_STREAM_WIDTH
         int "Sub stream width (PPA SRM 0.5x scale)"
         default 640
@@ -1363,6 +1373,8 @@ menu "RTSP Video Streaming"
         int "Sub stream maximum QP"
         default 40
         range 0 51
+
+    endif
 
     config RTSP_ENABLE_PARAM_CONTROL
         bool "Allow runtime encoder parameter control via RTSP SET_PARAMETER"

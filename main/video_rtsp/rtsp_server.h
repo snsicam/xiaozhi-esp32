@@ -18,7 +18,7 @@ extern "C" {
 
 #define RTSP_STREAM_MAIN 0
 #define RTSP_STREAM_SUB 1
-#define RTSP_STREAM_COUNT 2
+#define RTSP_STREAM_COUNT VIDEO_RTSP_STREAM_COUNT
 #define RTSP_DEFAULT_FPS 30
 
 /**
@@ -37,7 +37,8 @@ typedef struct {
 /**
  * @brief Initialize the RTSP 1.0 server state (no listener yet).
  *
- * URLs: rtsp://<ip>/ch0/stream0 (main) and rtsp://<ip>/ch0/stream1 (sub).
+ * URLs: rtsp://<ip>/ch0/stream0 (main), plus rtsp://<ip>/ch0/stream1 (sub)
+ * when CONFIG_RTSP_SUB_STREAM_ENABLE is set.
  * Call rtsp_server_listen() once the network is up to start accepting clients.
  */
 esp_err_t rtsp_server_start(rtsp_playing_changed_cb on_playing_changed,

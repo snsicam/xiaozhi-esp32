@@ -8,6 +8,7 @@
 
 #include "esp_err.h"
 #include "esp_h264_enc_dual.h"
+#include "esp_h264_enc_single.h"
 #include "rtsp_params.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -15,10 +16,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#define VIDEO_RTSP_STREAM_COUNT 2
-#define VIDEO_RTSP_STREAM_MAIN  0
-#define VIDEO_RTSP_STREAM_SUB   1
 
 typedef struct {
     uint16_t width;
@@ -35,7 +32,8 @@ typedef struct {
 } dual_encoder_config_t;
 
 typedef struct {
-    esp_h264_enc_dual_handle_t handle;
+    esp_h264_enc_dual_handle_t dual_handle;   /* CONFIG_RTSP_SUB_STREAM_ENABLE */
+    esp_h264_enc_handle_t single_handle;      /* main stream only */
     uint8_t *out_buf[VIDEO_RTSP_STREAM_COUNT];
     uint32_t out_buf_len[VIDEO_RTSP_STREAM_COUNT];
     uint32_t in_len[VIDEO_RTSP_STREAM_COUNT];
@@ -50,9 +48,10 @@ typedef struct {
 } dual_encoder_pending_t;
 
 /**
- * @brief Create the dual hardware H.264 encoder and its aligned bitstream buffers.
+ * @brief Create the hardware H.264 encoder and its aligned bitstream buffers.
  *
- * cfg0 is the main stream and cfg1 is the sub stream; both must share the same GOP.
+ * With CONFIG_RTSP_SUB_STREAM_ENABLE, creates a dual encoder (cfg0 main,
+ * cfg1 sub, both sharing the same GOP); otherwise a single main-stream encoder.
  */
 esp_err_t dual_encoder_init(const dual_encoder_config_t *cfg, dual_encoder_t *enc);
 

@@ -33,6 +33,8 @@
 
 static const char* TAG = "rtsp";
 
+static void send_status(int fd, int cseq, uint32_t session_id, const char* status);
+
 #define RTSP_PORT CONFIG_RTSP_PORT
 #define RTSP_BUF_SIZE 1024
 /* Task stacks live in PSRAM via xTaskCreateStatic so the RTSP server does
@@ -275,13 +277,15 @@ static int parse_stream_uri(const char* uri, size_t uri_len) {
     if (find_substr(uri, uri_len, "/ch0/stream0")) {
         return RTSP_STREAM_MAIN;
     }
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     if (find_substr(uri, uri_len, "/ch0/stream1")) {
         return RTSP_STREAM_SUB;
     }
+#endif
     return -1;
 }
 
-/* SET/GET_PARAMETER URI: /ch0/stream0, /ch0/stream1, or /ch0[/control] for both */
+/* SET/GET_PARAMETER URI: /ch0/stream0, /ch0/stream1, or /ch0[/control] for all streams */
 static uint8_t parse_parameter_stream_mask(const char* request) {
     size_t uri_len = 0;
     const char* uri = get_request_uri(request, &uri_len);
@@ -291,11 +295,13 @@ static uint8_t parse_parameter_stream_mask(const char* request) {
     if (find_substr(uri, uri_len, "/ch0/stream0")) {
         return 1U << RTSP_STREAM_MAIN;
     }
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     if (find_substr(uri, uri_len, "/ch0/stream1")) {
         return 1U << RTSP_STREAM_SUB;
     }
+#endif
     if (find_substr(uri, uri_len, "/ch0/control") || find_substr(uri, uri_len, "/ch0")) {
-        return (1U << RTSP_STREAM_MAIN) | (1U << RTSP_STREAM_SUB);
+        return (1U << RTSP_STREAM_COUNT) - 1U;
     }
     return 0;
 }
@@ -384,6 +390,12 @@ static void __attribute__((noinline)) handle_describe(int fd, int cseq, const ch
     } else {
         ESP_LOGW(TAG, "DESCRIBE: no URI parsed (stream_id=-1), defaulting to stream0");
     }
+#if !CONFIG_RTSP_SUB_STREAM_ENABLE
+    if (uri && find_substr(uri, uri_len, "/ch0/stream1")) {
+        send_status(fd, cseq, 0, "404 Not Found");
+        return;
+    }
+#endif
     if (stream_id < 0) {
         stream_id = 0;  /* default to main stream */
     }
