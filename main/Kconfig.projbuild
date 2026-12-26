@@ -776,6 +776,23 @@ menu "Ethernet Configuration"
 
 endmenu
 
+menu "Default WiFi (Waveshare ESP32-P4-NANO)"
+    depends on XIAOZHI_NETWORK_WIFI
+
+    config XIAOZHI_DEFAULT_WIFI_SSID
+        string "Default WiFi SSID"
+        default "360WiFi20260701-2.4G"
+        help
+            SSID injected into NVS on first boot when no WiFi credentials are saved.
+            Leave empty to disable the preset WiFi and use hotspot/BluFi provisioning.
+
+    config XIAOZHI_DEFAULT_WIFI_PASSWORD
+        string "Default WiFi password"
+        default "12344321"
+        help
+            Password for the preset default WiFi SSID. Leave empty for an open network.
+endmenu
+
 choice ESP32_S3_LCD_EV_BOARD_VERSION
     depends on BOARD_TYPE_ESP32_S3_LCD_EV_BOARD
     prompt "EV_BOARD Type"

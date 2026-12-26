@@ -31,6 +31,11 @@
 #include <esp_lvgl_port.h>
 #include "esp_lcd_touch_gt911.h"
 
+#if CONFIG_SLAVE_SOC_WIFI_SUPPORT_5G && !CONFIG_XIAOZHI_NETWORK_ETHERNET
+#include <esp_event.h>
+#include <esp_wifi.h>
+#endif
+
 #if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
 #include "video_rtsp.h"
 #include "esp_event.h"
@@ -110,9 +115,21 @@ static void RtspEventRegisterTask(void* /*arg*/) {
 #define TAG "WaveshareEsp32p4nano"
 
 // 预置默认 WiFi（仅当 NVS 中无任何已保存 SSID 时写入一次，避免覆盖配网结果）。
-// 如需更换 WiFi，改这里后重新编译烧录；或用手机配网网页覆盖。
-#define DEFAULT_WIFI_SSID     "360WiFi20260701-2.4G"
-#define DEFAULT_WIFI_PASSWORD "12344321"
+// 可通过 menuconfig -> Default WiFi (Waveshare ESP32-P4-NANO) 修改；
+// SSID 留空则关闭预置 WiFi，改用配网方式。
+#define DEFAULT_WIFI_SSID     CONFIG_XIAOZHI_DEFAULT_WIFI_SSID
+#define DEFAULT_WIFI_PASSWORD CONFIG_XIAOZHI_DEFAULT_WIFI_PASSWORD
+
+#if CONFIG_SLAVE_SOC_WIFI_SUPPORT_5G && !CONFIG_XIAOZHI_NETWORK_ETHERNET
+// ESP32-C5 从机在 STA 启动时需要显式下发一次 band mode，否则 5G AP 扫描失败（reason 201）。
+static void OnWifiStaStart(void* /*arg*/, esp_event_base_t /*base*/,
+                           int32_t /*id*/, void* /*data*/) {
+    esp_err_t err = esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_set_band_mode(AUTO) failed: %s", esp_err_to_name(err));
+    }
+}
+#endif
 
 #if CONFIG_XIAOZHI_NETWORK_ETHERNET
 using WaveshareEsp32p4nanoBase = EthernetBoard;
@@ -354,6 +371,16 @@ private:
     }
 
 public:
+#if CONFIG_SLAVE_SOC_WIFI_SUPPORT_5G && !CONFIG_XIAOZHI_NETWORK_ETHERNET
+    void StartNetwork() override {
+        // Register before WifiStation::Start() so band mode is applied before its first scan.
+        esp_event_loop_create_default();
+        esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_START,
+                                            &OnWifiStaStart, nullptr, nullptr);
+        WifiBoard::StartNetwork();
+    }
+#endif
+
     WaveshareEsp32p4nano() :
         boot_button_(BOOT_BUTTON_GPIO) {
         InitializeCodecI2c();
@@ -390,6 +417,9 @@ public:
     // 预置默认 WiFi：仅当 NVS 中无任何已保存 SSID 时写入一次，
     // 这样首次启动即可自动连接，无需手动配网；用户后续配网的结果会保留并覆盖。
     void InitializeDefaultWifi() {
+        if (DEFAULT_WIFI_SSID[0] == '\0') {
+            return;  // 未配置预置 SSID，等待热点/BluFi 配网
+        }
         auto& ssid_manager = SsidManager::GetInstance();
         if (!ssid_manager.GetSsidList().empty()) {
             return;  // 已有保存的 SSID（来自配网或上次预置），不覆盖

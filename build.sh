@@ -11,7 +11,9 @@ cd "$PROJECT_ROOT"
 # 默认配置（按需修改）
 ################################################################################
 # ESP-IDF 安装路径（本项目使用 v6.1.1）
-DEFAULT_IDF_PATH="${IDF_PATH:-$HOME/.espressif/v6.1.1/esp-idf}"
+IDF_VERSION_EXPECTED="v6.1.1"
+DEFAULT_IDF_PATH="${IDF_PATH:-$HOME/.espressif/${IDF_VERSION_EXPECTED}/esp-idf}"
+IDF_TARGET="esp32p4"
 
 # 默认 P4 板子（不传板子时使用）。当前目标硬件：
 #   ESP32-P4-NANO-WIFI6-DB（微雪，板载 ESP32-C5-MINI-1U 无线模块，SDIO）
@@ -40,13 +42,33 @@ DEFAULT_LANGUAGE="${XIAOZHI_DEFAULT_LANGUAGE:-zh-CN}"
 ################################################################################
 # 激活 ESP-IDF 环境
 ################################################################################
+check_idf_version() {
+    local ver
+    ver="$(idf.py --version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' || true)"
+    [ "$ver" = "$IDF_VERSION_EXPECTED" ]
+}
+
+# 跨 IDF 版本切换时 CMake 生成器可能冲突，清理旧 build/ 缓存
+check_generator_conflict() {
+    local cache="build/CMakeCache.txt"
+    [ -f "$cache" ] || return 0
+    local cache_gen
+    cache_gen="$(grep -i '^CMAKE_GENERATOR:' "$cache" 2>/dev/null | cut -d= -f2 || true)"
+    if [ -n "$cache_gen" ] && [[ "$cache_gen" != *"Ninja"* ]]; then
+        echo "[WARN] 检测到 CMake 生成器冲突: 缓存中为 '$cache_gen'，当前 IDF 使用 Ninja，自动清理 build/"
+        rm -rf build
+    fi
+}
+
 activate_idf() {
-    # 已激活（IDF_PATH 存在且 idf.py 在 PATH 中）则直接返回
-    if command -v idf.py >/dev/null 2>&1 && [ -n "${IDF_PATH:-}" ]; then
+    # 已激活且版本匹配则直接返回
+    if command -v idf.py >/dev/null 2>&1 && [ -n "${IDF_PATH:-}" ] && check_idf_version; then
+        check_generator_conflict
         return 0
     fi
 
     local candidates=(
+        "$HOME/.espressif/${IDF_VERSION_EXPECTED}/esp-idf"
         "${DEFAULT_IDF_PATH}"
         "${IDF_EXPORT:-}"
         "$HOME/esp-idf"
@@ -63,12 +85,16 @@ activate_idf() {
             echo "[INFO] 激活 ESP-IDF: $cand"
             # shellcheck disable=SC1090
             source "$cand/export.sh" >/dev/null
-            return 0
+            if check_idf_version; then
+                check_generator_conflict
+                return 0
+            fi
+            echo "[WARN] $cand 不是 $IDF_VERSION_EXPECTED，继续探测 ..."
         fi
     done
 
-    cat >&2 <<'EOF'
-[ERROR] 未找到 ESP-IDF 环境。请先安装 ESP-IDF（推荐 release/v6.1 分支），
+    cat >&2 <<EOF
+[ERROR] 未找到 ESP-IDF $IDF_VERSION_EXPECTED 环境。请先安装 ESP-IDF，
 并通过以下任一方式提供，然后重新运行本脚本：
   export IDF_PATH=/path/to/esp-idf
   或
@@ -77,11 +103,22 @@ EOF
     return 1
 }
 
+ensure_target() {
+    if [ -f sdkconfig ] && grep -q "CONFIG_IDF_TARGET=\"$IDF_TARGET\"" sdkconfig; then
+        return 0
+    fi
+    echo "[INFO] 设置目标芯片为 $IDF_TARGET ..."
+    idf.py set-target "$IDF_TARGET"
+}
+
 ################################################################################
 # 调用标准构建入口
 ################################################################################
+# 统一使用 python（与 idf.py 的 #!/usr/bin/env python 一致）：
+# 若此处用 python3，CMakeCache.PYTHON 会写入 .../bin/python3，
+# 随后 idf.py menuconfig 会因 sys.executable 为 .../bin/python 而报环境不一致。
 run_build_py() {
-    python3 scripts/build.py "$@"
+    python scripts/build.py "$@"
 }
 
 ################################################################################
@@ -261,6 +298,7 @@ case "$cmd" in
     menuconfig)
         shift
         activate_idf
+        ensure_target
         idf.py menuconfig "$@"
         ;;
 
