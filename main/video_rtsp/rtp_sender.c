@@ -26,12 +26,16 @@ static const char* TAG = "rtp";
 #define RTP_MTU 1400
 #define RTP_HEADER_SIZE 12
 
-/* On sendto() failure (e.g. ENOBUFS from WiFi TX ring pressure during a
- * frame burst), retry with a slightly longer backoff. The encode loop runs
- * at 30fps (33ms/frame), so total backoff of 3 retries x 5ms = 15ms is
- * safe; if it still fails we drop the datagram (receiver sees a gap). */
-#define RTP_SEND_RETRIES 3
-#define RTP_SEND_RETRY_DELAY_MS 5
+/* On sendto() failure (e.g. ENOBUFS from WiFi/ETH TX ring pressure during
+ * a frame burst), retry with short backoff. Mirrors the esp32p4-uvc-video
+ * project (20 retries x 1ms): a fine-grained retry loop keeps the encode_task
+ * from stalling on any single datagram, which is critical for end-to-end
+ * latency at 30fps — the encoder produces a frame every 33ms and is both
+ * the producer and consumer of the pipeline, so any blocking here queues
+ * frames and inflates realtime latency. Total budget ~20ms, well under one
+ * frame period. */
+#define RTP_SEND_RETRIES 20
+#define RTP_SEND_RETRY_DELAY_MS 1
 
 /* 90kHz clock ticks per frame at 30fps */
 #define TICKS_PER_FRAME_30FPS 3000
@@ -220,11 +224,15 @@ esp_err_t rtp_session_init(rtp_session_t* session, uint32_t local_ip) {
         return ESP_FAIL;
     }
 
-    /* Set a large send buffer to absorb frame bursts. At 4Mbps/30fps,
-     * a full frame (~130KB) can arrive as a burst of ~100 UDP packets.
-     * ESP-Hosted WiFi has limited TX descriptors, so a bigger SO_SNDBUF
-     * gives the stack room to queue packets. */
-    int sndbuf = 262144;  /* 256KB */
+    /* Keep the send buffer small (64KB) — matching the esp32p4-uvc-video
+     * project. A larger buffer (256KB) lets the kernel queue a whole frame
+     * burst before back-pressuring us; those queued packets are not sent
+     * yet, they sit in the UDP TX queue, which directly adds to end-to-end
+     * latency. With a small buffer + the 20x1ms retry loop above, the stack
+     * returns ENOBUFS quickly when the TX ring is full, and we either retry
+     * briefly or drop the datagram — keeping the pipeline realtime instead
+     * of letting frames pile up in kernel queues. */
+    int sndbuf = 65536;  /* 64KB */
     setsockopt(session->sock_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 
     ESP_LOGI(TAG, "RTP session initialized (SSRC=0x%08lx)", (unsigned long)session->ssrc);

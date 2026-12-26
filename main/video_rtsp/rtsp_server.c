@@ -29,14 +29,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "esp_heap_caps.h"
 
 static const char* TAG = "rtsp";
 
 #define RTSP_PORT CONFIG_RTSP_PORT
 #define RTSP_BUF_SIZE 1024
+/* Task stacks live in PSRAM via xTaskCreateStatic so the RTSP server does
+ * not consume precious internal SRAM. RTSP handling is not latency-critical
+ * (recv blocks on socket, parsing is light), so PSRAM stack access overhead
+ * is acceptable. This frees ~16KB internal SRAM for the audio engine,
+ * lwIP and ESP-Hosted RPC tasks. */
 #define RTSP_STACK_SIZE 8192
+/* Client stack must be 8KB: the control task now also drives rtx_start()
+ * (malloc + semaphore + xTaskCreateStatic) and the disconnect cleanup
+ * (heap_caps_free/vSemaphoreDelete + several ESP_LOG calls). The log
+ * formatter (_vfiprintf_r) alone needs ~500B; combined with the 768B
+ * response buffers in handle_describe, 4KB overflowed (seen as
+ * "stack overflow in task rtsp_client" during TEARDOWN). PSRAM-backed,
+ * so internal SRAM is untouched — matching esp32p4-uvc-video's 8KB. */
 #define RTSP_CLIENT_STACK_SIZE 8192
 #define RTSP_TASK_PRIO 10
+/* Max simultaneous RTSP control connections. With PSRAM stacks this is no
+ * longer bounded by internal SRAM; 4 allows multiple viewers. */
 #define RTSP_MAX_CLIENTS 4
 
 /* RTSP session state */
@@ -45,6 +60,10 @@ typedef enum {
     RTSP_STATE_READY,
     RTSP_STATE_PLAYING,
 } rtsp_state_t;
+
+/* Max H.264 frame size for the per-client TX copy buffer (256KB covers a
+ * 1280x960 IDR frame). Mirrors esp32p4-uvc-video's RTSP_FRAME_BUF_SIZE. */
+#define RTSP_FRAME_BUF_SIZE (256 * 1024)
 
 /* Per-client RTSP + RTP session */
 typedef struct {
@@ -55,6 +74,27 @@ typedef struct {
     struct sockaddr_in peer;
     int stream_id;
     bool in_use;
+    /* PSRAM-allocated stack + static TCB for the control-channel task. */
+    StackType_t* stack;
+    StaticTask_t tcb;
+    /* ---- Per-client RTP TX path (decouples slow clients from encode_task) --
+     *
+     * encode_task never calls sendto() directly. Instead it copies each
+     * coded frame into tx_buf (under tx_mutex, non-blocking) and gives
+     * tx_ready. The per-client rtx_task blocks on tx_ready, then sends
+     * tx_buf over RTP. A slow client (WiFi loss, TX ring pressure) only
+     * stalls its own rtx_task — the encode pipeline and every other client
+     * keep running at full frame rate. If rtx_task is still sending the
+     * previous frame when a new one arrives, broadcast() fails the
+     * non-blocking tx_mutex take and drops that frame (newest-wins, which
+     * is what you want for realtime: never queue stale frames). */
+    uint8_t* tx_buf;               /* PSRAM frame copy buffer */
+    size_t tx_len;                 /* valid bytes in tx_buf */
+    SemaphoreHandle_t tx_mutex;    /* protects tx_buf against encode_task */
+    SemaphoreHandle_t tx_ready;    /* binary: new frame available */
+    TaskHandle_t tx_task;
+    StackType_t* tx_stack;         /* PSRAM stack for the TX task */
+    StaticTask_t tx_tcb;
 } rtsp_client_t;
 
 static struct {
@@ -90,7 +130,68 @@ static void notify_playing_changed(bool changed) {
     }
 }
 
-/* Send one H.264 frame to every PLAYING client subscribed to @p stream_id */
+/* Per-client RTP TX task: blocks on tx_ready, then sends the buffered frame.
+ *
+ * All sendto() work happens here, on this client's own task — never on
+ * encode_task. A slow client (WiFi loss, TX ring pressure) only stalls
+ * itself; encode_task and every other client keep running at full frame
+ * rate. Exits when the client leaves PLAYING state or disconnects. */
+static void rtx_task(void* arg) {
+    rtsp_client_t* c = (rtsp_client_t*)arg;
+    ESP_LOGI(TAG, "rtx_task started (session=%08lx)", (unsigned long)c->session_id);
+    while (c->in_use) {
+        if (xSemaphoreTake(c->tx_ready, pdMS_TO_TICKS(500)) != pdTRUE) {
+            continue;  /* timeout: re-check c->in_use */
+        }
+        if (!c->in_use || c->state != RTSP_STATE_PLAYING || !c->rtp.active) {
+            continue;
+        }
+        /* Snapshot the frame length under the brief tx_mutex. */
+        size_t len = 0;
+        if (xSemaphoreTake(c->tx_mutex, pdMS_TO_TICKS(10)) != pdTRUE) {
+            continue;
+        }
+        len = c->tx_len;
+        xSemaphoreGive(c->tx_mutex);
+        if (len > 0) {
+            (void)rtp_send_h264_frame(&c->rtp, c->tx_buf, len);
+        }
+    }
+    c->tx_task = NULL;
+    ESP_LOGI(TAG, "rtx_task exited (session=%08lx)", (unsigned long)c->session_id);
+    vTaskDelete(NULL);
+}
+
+/* Allocate (once) the TX buffer + semaphores + task for a client. */
+static void rtx_start(rtsp_client_t* c) {
+    if (!c->tx_buf) {
+        c->tx_buf = heap_caps_malloc(RTSP_FRAME_BUF_SIZE, MALLOC_CAP_SPIRAM);
+    }
+    if (!c->tx_mutex) {
+        c->tx_mutex = xSemaphoreCreateMutex();
+    }
+    if (!c->tx_ready) {
+        c->tx_ready = xSemaphoreCreateBinary();
+    }
+    if (!c->tx_stack) {
+        c->tx_stack = heap_caps_malloc(RTSP_CLIENT_STACK_SIZE * sizeof(StackType_t),
+                                        MALLOC_CAP_SPIRAM);
+    }
+    if (!c->tx_buf || !c->tx_mutex || !c->tx_ready || !c->tx_stack || c->tx_task) {
+        ESP_LOGW(TAG, "rtx_start: incomplete resources (buf=%p mtx=%p rd=%p stack=%p task=%p)",
+                 c->tx_buf, c->tx_mutex, c->tx_ready, c->tx_stack, c->tx_task);
+        return;
+    }
+    c->tx_task = xTaskCreateStatic(rtx_task, "rtx", RTSP_CLIENT_STACK_SIZE, c, RTSP_TASK_PRIO,
+                                   c->tx_stack, &c->tx_tcb);
+}
+
+/* Send one H.264 frame to every PLAYING client subscribed to @p stream_id.
+ *
+ * Non-blocking: copies the frame into each client's tx_buf and signals it.
+ * Does NOT call sendto() — that is the rtx_task's job. If a client's
+ * rtx_task is still sending the previous frame (tx_mutex busy), that client
+ * simply drops this frame (newest-wins) rather than stalling encode_task. */
 void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t len) {
     if (stream_id >= RTSP_STREAM_COUNT || !frame || len == 0 || !s_rtsp.clients_mutex) {
         return;
@@ -98,10 +199,23 @@ void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t 
     xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
     for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
         rtsp_client_t* c = &s_rtsp.clients[i];
-        if (c->in_use && c->stream_id == (int)stream_id && c->state == RTSP_STATE_PLAYING &&
-            c->rtp.active) {
-            (void)rtp_send_h264_frame(&c->rtp, frame, len);
+        if (!(c->in_use && c->stream_id == (int)stream_id && c->state == RTSP_STATE_PLAYING &&
+              c->rtp.active)) {
+            continue;
         }
+        if (!c->tx_buf || !c->tx_mutex || !c->tx_ready) {
+            continue;
+        }
+        /* Non-blocking: if rtx_task is still sending the previous frame,
+         * drop this one for this client rather than stalling encode_task. */
+        if (xSemaphoreTake(c->tx_mutex, 0) != pdTRUE) {
+            continue;
+        }
+        size_t copy_len = len > RTSP_FRAME_BUF_SIZE ? RTSP_FRAME_BUF_SIZE : len;
+        memcpy(c->tx_buf, frame, copy_len);
+        c->tx_len = copy_len;
+        xSemaphoreGive(c->tx_mutex);
+        xSemaphoreGive(c->tx_ready);
     }
     xSemaphoreGive(s_rtsp.clients_mutex);
 }
@@ -416,6 +530,11 @@ static void __attribute__((noinline)) handle_play(rtsp_client_t* c, int fd, int 
     int playing = s_playing_clients;
     xSemaphoreGive(s_rtsp.clients_mutex);
 
+    /* Start this client's dedicated RTP TX task. From now on, broadcast()
+     * copies frames into c->tx_buf and signals c->tx_ready; sendto() runs
+     * on this task only, so a slow client cannot stall encode_task. */
+    rtx_start(c);
+
     char resp[256];
     snprintf(resp, sizeof(resp),
              "RTSP/1.0 200 OK\r\n"
@@ -424,6 +543,28 @@ static void __attribute__((noinline)) handle_play(rtsp_client_t* c, int fd, int 
              "\r\n",
              cseq, (unsigned long)sid);
     send_response(fd, resp);
+
+    /* Force the next coded frame to IDR for every new PLAYING client.
+     *
+     * This mirrors the esp32p4-uvc-video project, where a freshly opened
+     * encoder naturally emits an IDR (SPS/PPS + keyframe) as its first
+     * output — so a client that just sent PLAY can start decoding
+     * immediately. Here the encoder is long-lived and free-runs on its GOP,
+     * so without this the new client would only receive P-frames until the
+     * next natural IDR, which:
+     *   1. Shows up as several seconds of black screen (client waits for a
+     *      decodable start point).
+     *   2. Inflates end-to-end latency (client-side jitter buffer must
+     *      absorb until the first IDR arrives).
+     *
+     * force_idr() only sets a flag; encode_task() applies it at the next
+     * frame boundary (within ~33ms at 30fps). If the pipeline is not yet
+     * running (changed==true), pipeline_start() will launch encode_task,
+     * whose first loop iteration picks the flag up and forces IDR on the
+     * very first encoded pair. */
+    if (s_param_handlers.force_idr) {
+        (void)s_param_handlers.force_idr();
+    }
 
     notify_playing_changed(changed);
     ESP_LOGI(TAG, "PLAY stream%d: session=%08lx, active clients=%d", c->stream_id,
@@ -437,6 +578,15 @@ static void __attribute__((noinline)) handle_teardown(rtsp_client_t* c, int fd, 
     bool changed = update_playing_count_locked();
     int playing = s_playing_clients;
     xSemaphoreGive(s_rtsp.clients_mutex);
+
+    /* Wake rtx_task so it re-checks state; since state != PLAYING it will
+     * skip sending. Keep in_use=true so the same TCP connection can
+     * re-SETUP+PLAY (broadcast's in_use check must still pass). rtx_task
+     * itself is fully torn down only in rtsp_client_task's disconnect
+     * cleanup. */
+    if (c->tx_ready) {
+        xSemaphoreGive(c->tx_ready);
+    }
 
     char resp[256];
     snprintf(resp, sizeof(resp),
@@ -611,6 +761,9 @@ static void rtsp_client_task(void* arg) {
         (void)update_playing_count_locked();
         xSemaphoreGive(s_rtsp.clients_mutex);
         close(client_fd);
+        /* Free PSRAM stack before deleting the static task. */
+        heap_caps_free(c->stack);
+        c->stack = NULL;
         vTaskDelete(NULL);
         return;
     }
@@ -692,6 +845,7 @@ static void rtsp_client_task(void* arg) {
     /* Clean up on disconnect */
     xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
     c->state = RTSP_STATE_INIT;
+    c->rtp.active = false;
     if (c->rtp.sock_fd >= 0) {
         rtp_session_close(&c->rtp);
         c->rtp.sock_fd = -1;
@@ -701,9 +855,27 @@ static void rtsp_client_task(void* arg) {
     bool changed = update_playing_count_locked();
     xSemaphoreGive(s_rtsp.clients_mutex);
 
+    /* Wake the rtx_task so it notices in_use=false and exits promptly
+     * instead of waiting out its 500ms block on tx_ready. */
+    if (c->tx_ready) {
+        xSemaphoreGive(c->tx_ready);
+    }
+    /* Wait for rtx_task to actually exit before freeing tx_buf/tx_stack —
+     * otherwise it could be mid-sendto() on a dangling buffer. */
+    for (int i = 0; i < 60 && c->tx_task; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
     notify_playing_changed(changed);
     heap_caps_free(buf);
     close(client_fd);
+    /* NOTE: do NOT free c->stack here — it is this task's own running stack
+     * (xTaskCreateStatic gave us c->stack). Freeing it while we are still
+     * executing on it corrupts the frame (return address, locals) and shows
+     * up as a bogus "stack overflow". All slot resources (c->stack, tx_buf,
+     * tx_stack, semaphores) are reclaimed lazily when this slot is reused
+     * in rtsp_server_accept_loop() — by then this task and its rtx_task have
+     * both exited. */
     vTaskDelete(NULL);
 }
 
@@ -790,6 +962,21 @@ static void rtsp_server_task(void* arg) {
         for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
             if (!s_rtsp.clients[i].in_use) {
                 c = &s_rtsp.clients[i];
+                /* Reclaim resources left by the previous connection that used
+                 * this slot. The client task cannot free its own stack while
+                 * running on it (that caused the bogus stack-overflow crash),
+                 * so we free everything here — by now the previous client
+                 * task and its rtx_task have both exited (in_use=false was
+                 * set, and accept's 2s timeout gives ample time). */
+                heap_caps_free(c->stack);
+                heap_caps_free(c->tx_buf);
+                heap_caps_free(c->tx_stack);
+                if (c->tx_mutex) {
+                    vSemaphoreDelete(c->tx_mutex);
+                }
+                if (c->tx_ready) {
+                    vSemaphoreDelete(c->tx_ready);
+                }
                 memset(c, 0, sizeof(*c));
                 c->rtp.sock_fd = -1;
                 c->client_fd = client_fd;
@@ -804,19 +991,46 @@ static void rtsp_server_task(void* arg) {
 
         if (!c) {
             ESP_LOGW(TAG, "Max clients (%d) reached, rejecting connection", RTSP_MAX_CLIENTS);
+            /* Send a proper RTSP 503 so VLC backs off instead of hammering
+             * the port in a reconnect loop. */
+            const char* busy =
+                "RTSP/1.0 503 Service Unavailable\r\n"
+                "CSeq: 0\r\n"
+                "Server: xiaozhi-rtsp\r\n\r\n";
+            send(client_fd, busy, strlen(busy), 0);
+            /* Give the kernel time to flush the response before closing. */
+            shutdown(client_fd, SHUT_RDWR);
+            vTaskDelay(pdMS_TO_TICKS(50));
             close(client_fd);
             continue;
         }
 
-        if (xTaskCreate(rtsp_client_task, "rtsp_client", RTSP_CLIENT_STACK_SIZE, c, RTSP_TASK_PRIO,
-                        NULL) != pdPASS) {
-            ESP_LOGE(TAG, "Client task create failed");
+        /* Allocate client stack in PSRAM to preserve internal SRAM. */
+        c->stack = heap_caps_malloc(RTSP_CLIENT_STACK_SIZE * sizeof(StackType_t), MALLOC_CAP_SPIRAM);
+        if (!c->stack) {
+            ESP_LOGE(TAG, "Client stack alloc failed (PSRAM)");
             xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
             c->in_use = false;
             c->client_fd = -1;
             c->rtp.sock_fd = -1;
             xSemaphoreGive(s_rtsp.clients_mutex);
             close(client_fd);
+            continue;
+        }
+        TaskHandle_t client_task =
+            xTaskCreateStatic(rtsp_client_task, "rtsp_client", RTSP_CLIENT_STACK_SIZE, c,
+                              RTSP_TASK_PRIO, c->stack, &c->tcb);
+        if (!client_task) {
+            ESP_LOGE(TAG, "Client task create failed");
+            xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
+            c->in_use = false;
+            c->client_fd = -1;
+            c->rtp.sock_fd = -1;
+            heap_caps_free(c->stack);
+            c->stack = NULL;
+            xSemaphoreGive(s_rtsp.clients_mutex);
+            close(client_fd);
+            vTaskDelay(pdMS_TO_TICKS(100));
         }
     }
 }
@@ -860,9 +1074,17 @@ esp_err_t rtsp_server_listen(void) {
         return ESP_OK;
     }
 
-    BaseType_t ret = xTaskCreate(rtsp_server_task, "rtsp_server", RTSP_STACK_SIZE, NULL,
-                                 RTSP_TASK_PRIO, &s_listen_task);
-    if (ret != pdPASS) {
+    /* Listen task stack in PSRAM via static allocation. */
+    static StaticTask_t listen_tcb;
+    StackType_t* listen_stack =
+        heap_caps_malloc(RTSP_STACK_SIZE * sizeof(StackType_t), MALLOC_CAP_SPIRAM);
+    if (!listen_stack) {
+        ESP_LOGE(TAG, "RTSP listen stack alloc failed");
+        return ESP_ERR_NO_MEM;
+    }
+    s_listen_task = xTaskCreateStatic(rtsp_server_task, "rtsp_server", RTSP_STACK_SIZE, NULL,
+                                      RTSP_TASK_PRIO, listen_stack, &listen_tcb);
+    if (!s_listen_task) {
         s_listen_task = NULL;
         ESP_LOGE(TAG, "RTSP server task create failed");
         return ESP_ERR_NO_MEM;

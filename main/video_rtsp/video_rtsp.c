@@ -18,6 +18,7 @@
 #include "dual_encoder_manager.h"
 #include "esp_check.h"
 #include "esp_h264_alloc.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -61,6 +62,31 @@ static TaskHandle_t s_cap_task;
 static TaskHandle_t s_ppa_task;
 static TaskHandle_t s_enc_task;
 
+/* Pipeline task stacks live in PSRAM (via xTaskCreateStatic) to keep the
+ * precious internal SRAM free for the audio engine, lwIP and RPC tasks.
+ * Pipeline tasks are compute-bound (V4L2/PPA/H.264), not latency-critical,
+ * so PSRAM stack access overhead is acceptable. Mirrors the wake-word and
+ * AFE engine pattern already used in this project. */
+static StackType_t* s_cap_stack;
+static StackType_t* s_ppa_stack;
+static StackType_t* s_enc_stack;
+static StaticTask_t s_cap_tcb;
+static StaticTask_t s_ppa_tcb;
+static StaticTask_t s_enc_tcb;
+
+static BaseType_t alloc_pipeline_stacks(void) {
+    if (!s_cap_stack) {
+        s_cap_stack = heap_caps_malloc(PIPELINE_STACK * sizeof(StackType_t), MALLOC_CAP_SPIRAM);
+    }
+    if (!s_ppa_stack) {
+        s_ppa_stack = heap_caps_malloc(PIPELINE_STACK * sizeof(StackType_t), MALLOC_CAP_SPIRAM);
+    }
+    if (!s_enc_stack) {
+        s_enc_stack = heap_caps_malloc(PIPELINE_STACK * sizeof(StackType_t), MALLOC_CAP_SPIRAM);
+    }
+    return (s_cap_stack && s_ppa_stack && s_enc_stack) ? pdPASS : pdFAIL;
+}
+
 void video_rtsp_camera_lock(void) {
     if (s_camera_lock) {
         xSemaphoreTake(s_camera_lock, portMAX_DELAY);
@@ -102,13 +128,14 @@ static void build_encoder_config(dual_encoder_config_t* cfg) {
     };
 }
 
-static BaseType_t create_pinned(TaskFunction_t fn, const char* name, TaskHandle_t* out,
-                                BaseType_t core) {
+static TaskHandle_t create_pinned_static(TaskFunction_t fn, const char* name, StackType_t* stack,
+                                        StaticTask_t* tcb, BaseType_t core) {
 #if CONFIG_FREERTOS_UNICORE
     (void)core;
-    return xTaskCreate(fn, name, PIPELINE_STACK, NULL, PIPELINE_PRIO, out);
+    return xTaskCreateStatic(fn, name, PIPELINE_STACK, NULL, PIPELINE_PRIO, stack, tcb);
 #else
-    return xTaskCreatePinnedToCore(fn, name, PIPELINE_STACK, NULL, PIPELINE_PRIO, out, core);
+    return xTaskCreateStaticPinnedToCore(fn, name, PIPELINE_STACK, NULL, PIPELINE_PRIO, stack,
+                                         tcb, core);
 #endif
 }
 
@@ -253,10 +280,28 @@ static void pipeline_start(void) {
             return;
         }
     }
+    /* Retry camera_start once on S_FMT failure. On a fresh boot the CSI
+     * device may be in a dirty state left by the EspVideo capture selftest
+     * (or a previous session that did not fully release it). Observed in the
+     * field: first PLAY fails with "S_FMT failed" while a close+reopen a
+     * moment later succeeds — VLC then sees a multi-second black screen
+     * until the user reconnects. Close the device, wait for the driver to
+     * quiesce, re-open, and start again. */
     esp_err_t ret = camera_start(&s_camera, CONFIG_RTSP_CAMERA_WIDTH, CONFIG_RTSP_CAMERA_HEIGHT,
                                  V4L2_PIX_FMT_YUV420);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "camera_start failed: %s", esp_err_to_name(ret));
+        ESP_LOGW(TAG, "camera_start first attempt failed (%s); closing device and retrying",
+                 esp_err_to_name(ret));
+        camera_close(&s_camera);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        ret = camera_open(&s_camera);
+        if (ret == ESP_OK) {
+            ret = camera_start(&s_camera, CONFIG_RTSP_CAMERA_WIDTH, CONFIG_RTSP_CAMERA_HEIGHT,
+                               V4L2_PIX_FMT_YUV420);
+        }
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "camera_start failed after retry: %s", esp_err_to_name(ret));
         camera_close(&s_camera);
         if (s_arbiter_resume) {
             (void)s_arbiter_resume(s_arbiter_ctx);
@@ -269,9 +314,10 @@ static void pipeline_start(void) {
     video_rtsp_camera_unlock();
 
     s_pipeline_run = true;
-    if (create_pinned(capture_task, "rtsp_cap", &s_cap_task, 1) != pdPASS ||
-        create_pinned(ppa_task, "rtsp_ppa", &s_ppa_task, 1) != pdPASS ||
-        create_pinned(encode_task, "rtsp_enc", &s_enc_task, 0) != pdPASS) {
+    if (alloc_pipeline_stacks() != pdPASS ||
+        !(s_cap_task = create_pinned_static(capture_task, "rtsp_cap", s_cap_stack, &s_cap_tcb, 1)) ||
+        !(s_ppa_task = create_pinned_static(ppa_task, "rtsp_ppa", s_ppa_stack, &s_ppa_tcb, 1)) ||
+        !(s_enc_task = create_pinned_static(encode_task, "rtsp_enc", s_enc_stack, &s_enc_tcb, 0))) {
         ESP_LOGE(TAG, "pipeline task create failed");
         s_pipeline_run = false;
         video_rtsp_camera_lock();
@@ -384,9 +430,17 @@ esp_err_t video_rtsp_set_params(uint8_t stream, const video_rtsp_enc_params_t* i
 }
 
 esp_err_t video_rtsp_force_idr(void) {
-    if (!s_params_mutex || !s_pipeline_run) {
+    if (!s_params_mutex) {
         return ESP_ERR_INVALID_STATE;
     }
+    /* Set the flag unconditionally: handle_play() may run before
+     * pipeline_start() (on_playing_changed is notified after the mutex is
+     * released). When the pipeline later starts, encode_task() picks this up
+     * and forces the first encoded pair to IDR — mirroring the UVC project,
+     * whose fresh encoder_start() naturally emits an IDR as its very first
+     * frame. Without this, a new RTSP client waits up to one full GOP
+     * (~333ms at GOP=10/30fps, longer under WiFi loss) for a keyframe,
+     * which the user sees as several seconds of black screen. */
     xSemaphoreTake(s_params_mutex, portMAX_DELAY);
     s_pending.force_idr = true;
     xSemaphoreGive(s_params_mutex);
@@ -443,6 +497,12 @@ esp_err_t video_rtsp_start(i2c_master_bus_handle_t i2c_bus) {
     (void)video_rtsp_params_load(s_params);
     memset(&s_pending, 0, sizeof(s_pending));
     s_reconfigure_pending = false;
+
+    /* Zero-initialised statics have cap_fd=0 (stdin), not -1. The
+     * pipeline_start() guard `if (s_camera.cap_fd < 0)` would then skip
+     * camera_open() and try VIDIOC_S_FMT on fd 0 — which always fails on a
+     * fresh boot. Initialise it to -1 so the first open() actually runs. */
+    s_camera.cap_fd = -1;
 
     esp_err_t ret = camera_pipeline_init(i2c_bus);
     ESP_RETURN_ON_ERROR(ret, TAG, "camera_pipeline_init failed");
@@ -577,6 +637,16 @@ static void log_cpu_usage(void) {
             cpu1 = 0;
         ESP_LOGI(TAG, "CPU: core0=%.1f%% | core1=%.1f%%", cpu0, cpu1);
 
+        /* Heap health: internal SRAM vs PSRAM free space. Internal SRAM
+         * (~340KB freely mallocable after 100KB DMA reserve) is the scarce
+         * resource — audio engine, lwIP and RPC all draw from it. */
+        size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+        size_t largest_internal = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        ESP_LOGI(TAG, "Heap: internal=%dKB free (largest=%dKB) | psram=%dKB free",
+                 (int)(free_internal / 1024), (int)(largest_internal / 1024),
+                 (int)(free_psram / 1024));
+
         /* Log top 5 non-IDLE tasks by runtime delta to identify CPU hogs. */
         /* Simple selection sort: find top 5 by runtime delta. */
         for (int rank = 0; rank < 5; rank++) {
@@ -646,11 +716,16 @@ static void perf_monitor_task(void* arg) {
 }
 
 esp_err_t video_rtsp_perf_monitor_start(void) {
-    BaseType_t ret = xTaskCreate(perf_monitor_task, "rtsp_perf", PERF_TASK_STACK, NULL, 1, NULL);
-    if (ret != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create perf monitor task");
+    /* Perf monitor only logs once per 5s; a PSRAM stack is fine and saves
+     * 4KB of internal SRAM. */
+    static StaticTask_t perf_tcb;
+    StackType_t* perf_stack =
+        heap_caps_malloc(PERF_TASK_STACK * sizeof(StackType_t), MALLOC_CAP_SPIRAM);
+    if (!perf_stack) {
         return ESP_FAIL;
     }
+    (void)xTaskCreateStatic(perf_monitor_task, "rtsp_perf", PERF_TASK_STACK, NULL, 1, perf_stack,
+                            &perf_tcb);
     ESP_LOGI(TAG, "Performance monitor started (interval=%ds)", PERF_INTERVAL_MS / 1000);
     return ESP_OK;
 }

@@ -1304,8 +1304,13 @@ menu "RTSP Video Streaming"
 
     config RTSP_H264_I_PERIOD
         int "H.264 GOP (shared by both streams)"
-        default 10
+        default 30
         range 1 120
+        help
+            Frames between IDR frames. 30 = one IDR per second at 30fps
+            (GOP aligned to the frame rate). The encoder forces an IDR on
+            every new RTSP PLAY, so this value only governs the steady-state
+            keyframe cadence for clients already watching.
 
     config RTSP_H264_MIN_QP
         int "Main stream minimum QP"
