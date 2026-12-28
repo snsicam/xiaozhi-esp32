@@ -65,6 +65,12 @@ void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t 
  */
 void rtsp_server_set_fps(uint8_t fps);
 
+/**
+ * @brief Cumulative count of frames dropped because a client's rtx_task was
+ *        still sending the previous frame (newest-wins backpressure).
+ */
+uint32_t rtsp_server_get_tx_drops(void);
+
 #ifdef __cplusplus
 }
 #endif

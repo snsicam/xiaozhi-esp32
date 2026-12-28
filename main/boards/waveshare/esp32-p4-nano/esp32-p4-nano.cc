@@ -456,6 +456,14 @@ public:
          return backlight_;
      }
 
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO && !CONFIG_XIAOZHI_NETWORK_ETHERNET
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+        /* RTSP 视频需要持续吞吐与低延时：与 esp32p4-uvc-video 一致禁用 WiFi 省电
+         * (WIFI_PS_NONE)。否则 C5 从机进入 MAX_MODEM 后 RTP UDP 突发会被缓冲/延迟。 */
+        (void)level;
+        WifiBoard::SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    }
+#endif
 };
 
 DECLARE_BOARD(WaveshareEsp32p4nano);

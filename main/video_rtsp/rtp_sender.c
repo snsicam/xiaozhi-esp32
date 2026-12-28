@@ -17,10 +17,16 @@
 #include <string.h>
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 static const char* TAG = "rtp";
+
+/* Diagnostic counter: datagrams that exhausted all sendto() retries. */
+static volatile uint32_t s_send_fail_count;
+
+uint32_t rtp_send_fail_count(void) { return s_send_fail_count; }
 
 /* Ethernet MTU=1500, IP=20, UDP=8, RTP=12 → max payload ~1400 */
 #define RTP_MTU 1400
@@ -58,6 +64,7 @@ static int rtp_send_datagram(rtp_session_t* s, const uint8_t* pkt, size_t len) {
         vTaskDelay(pdMS_TO_TICKS(RTP_SEND_RETRY_DELAY_MS));
     }
 
+    s_send_fail_count++;
     ESP_LOGW(TAG, "sendto failed after %d retries: errno %d (len=%u)", RTP_SEND_RETRIES, errno,
              (unsigned)len);
     return -1;
@@ -270,8 +277,12 @@ esp_err_t rtp_send_h264_frame(rtp_session_t* session, const uint8_t* frame, size
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* Advance timestamp by one frame period on the 90kHz RTP clock */
-    session->timestamp += session->timestamp_step;
+    /* Derive the 90kHz RTP timestamp from wall clock instead of assuming the
+     * configured FPS. When the capture/encode pipeline runs at ~20fps while
+     * configured for 30fps, a fixed 3000-tick step makes the RTP presentation
+     * timeline run slow (1.5x), causing late-frame drops and growing jitter
+     * buffer latency in VLC. Wall-clock timestamps stay correct at any FPS. */
+    session->timestamp = (uint32_t)((uint64_t)esp_timer_get_time() * 90 / 1000);
 
     /*
      * Parse Annex-B stream into individual NAL units.

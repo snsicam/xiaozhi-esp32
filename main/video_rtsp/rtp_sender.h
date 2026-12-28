@@ -80,6 +80,11 @@ esp_err_t rtp_send_h264_frame(rtp_session_t *session,
  */
 void rtp_session_close(rtp_session_t *session);
 
+/**
+ * @brief Cumulative count of datagrams that exhausted all sendto() retries
+ */
+uint32_t rtp_send_fail_count(void);
+
 #ifdef __cplusplus
 }
 #endif

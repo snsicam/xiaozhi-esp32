@@ -26,6 +26,7 @@
 #include "freertos/task.h"
 #include "linux/videodev2.h"
 #include "ppa_scaler.h"
+#include "rtp_sender.h"
 #include "rtsp_server.h"
 
 static const char* TAG = "video_rtsp";
@@ -33,6 +34,16 @@ static const char* TAG = "video_rtsp";
 #define PIPELINE_SLOTS CAM_BUFFER_COUNT
 #define PIPELINE_PRIO 6
 #define PIPELINE_STACK 8192
+#define ENC_STATS_INTERVAL_MS 1000
+
+/* Per-second encoder throughput stats: distinguish encoder starvation from
+ * RTP TX backpressure. Updated by pipeline tasks, snapshotted in encode_task. */
+static uint32_t s_enc_frames;
+static uint32_t s_enc_bytes[VIDEO_RTSP_STREAM_COUNT];
+static volatile uint32_t s_enc_queue_drops;
+static uint32_t s_prev_tx_drops;
+static uint32_t s_prev_rtp_fails;
+static TickType_t s_enc_stats_tick;
 
 _Static_assert(PIPELINE_SLOTS == 2, "Camera and PPA slot counts must match");
 
@@ -180,6 +191,7 @@ static void capture_task(void* arg) {
 #else
         if (xQueueSend(s_enc_q, &slot, pdMS_TO_TICKS(50)) != pdTRUE) {
 #endif
+            s_enc_queue_drops++;
             (void)camera_enqueue(&s_camera, buf_idx);
         }
     }
@@ -204,6 +216,7 @@ static void ppa_task(void* arg) {
             continue;
         }
         if (xQueueSend(s_enc_q, &slot, pdMS_TO_TICKS(50)) != pdTRUE) {
+            s_enc_queue_drops++;
             (void)camera_enqueue(&s_camera, slot);
         }
     }
@@ -214,6 +227,9 @@ static void ppa_task(void* arg) {
 
 static void encode_task(void* arg) {
     (void)arg;
+    s_enc_stats_tick = xTaskGetTickCount();
+    s_prev_tx_drops = rtsp_server_get_tx_drops();
+    s_prev_rtp_fails = rtp_send_fail_count();
     while (s_pipeline_run) {
         uint8_t slot = 0;
         if (xQueueReceive(s_enc_q, &slot, pdMS_TO_TICKS(100)) != pdTRUE) {
@@ -267,6 +283,8 @@ static void encode_task(void* arg) {
         uint32_t cap0 = 0;
         dual_encoder_get_output(&s_encoder, VIDEO_RTSP_STREAM_MAIN, &out0, &cap0);
         if (len0 > 0) {
+            s_enc_frames++;
+            s_enc_bytes[VIDEO_RTSP_STREAM_MAIN] += len0;
             rtsp_server_broadcast_h264(RTSP_STREAM_MAIN, out0, len0);
         }
 #if CONFIG_RTSP_SUB_STREAM_ENABLE
@@ -274,9 +292,35 @@ static void encode_task(void* arg) {
         uint32_t cap1 = 0;
         dual_encoder_get_output(&s_encoder, VIDEO_RTSP_STREAM_SUB, &out1, &cap1);
         if (len1 > 0) {
+            s_enc_bytes[VIDEO_RTSP_STREAM_SUB] += len1;
             rtsp_server_broadcast_h264(RTSP_STREAM_SUB, out1, len1);
         }
 #endif
+        TickType_t now = xTaskGetTickCount();
+        uint32_t elapsed_ms = pdTICKS_TO_MS(now - s_enc_stats_tick);
+        if (elapsed_ms >= ENC_STATS_INTERVAL_MS) {
+            uint32_t frames = s_enc_frames;
+            uint32_t bytes0 = s_enc_bytes[VIDEO_RTSP_STREAM_MAIN];
+            uint32_t bytes1 = s_enc_bytes[VIDEO_RTSP_STREAM_SUB];
+            uint32_t qdrop = s_enc_queue_drops;
+            uint32_t tx_drops = rtsp_server_get_tx_drops();
+            uint32_t rtp_fails = rtp_send_fail_count();
+            s_enc_frames = 0;
+            s_enc_bytes[VIDEO_RTSP_STREAM_MAIN] = 0;
+            s_enc_bytes[VIDEO_RTSP_STREAM_SUB] = 0;
+            s_enc_queue_drops = 0;
+            s_enc_stats_tick = now;
+            float sec = elapsed_ms / 1000.0f;
+            ESP_LOGI(TAG,
+                     "enc stats: fps=%.1f main=%.0fkbps (avg=%luB) sub=%.0fkbps qdrop=%lu "
+                     "txdrop=%lu rtp_fail=%lu/%lu",
+                     frames / sec, bytes0 * 8.0f / 1000.0f / sec,
+                     frames ? (unsigned long)(bytes0 / frames) : 0UL, bytes1 * 8.0f / 1000.0f / sec,
+                     (unsigned long)qdrop, (unsigned long)(tx_drops - s_prev_tx_drops),
+                     (unsigned long)(rtp_fails - s_prev_rtp_fails), (unsigned long)rtp_fails);
+            s_prev_tx_drops = tx_drops;
+            s_prev_rtp_fails = rtp_fails;
+        }
     }
     s_enc_task = NULL;
     vTaskDelete(NULL);

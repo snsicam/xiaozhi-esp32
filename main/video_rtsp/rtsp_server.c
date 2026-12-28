@@ -106,6 +106,8 @@ static struct {
 } s_rtsp;
 
 static volatile int s_playing_clients;
+static volatile uint32_t s_tx_drop_count;
+uint32_t rtsp_server_get_tx_drops(void) { return s_tx_drop_count; }
 static rtsp_playing_changed_cb s_on_playing_changed;
 static rtsp_param_handlers_t s_param_handlers;
 static void* s_on_playing_ctx;
@@ -212,6 +214,7 @@ void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t 
         /* Non-blocking: if rtx_task is still sending the previous frame,
          * drop this one for this client rather than stalling encode_task. */
         if (xSemaphoreTake(c->tx_mutex, 0) != pdTRUE) {
+            s_tx_drop_count++;
             continue;
         }
         size_t copy_len = len > RTSP_FRAME_BUF_SIZE ? RTSP_FRAME_BUF_SIZE : len;
