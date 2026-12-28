@@ -41,19 +41,20 @@ static void send_status(int fd, int cseq, uint32_t session_id, const char* statu
  * not consume precious internal SRAM. RTSP handling is not latency-critical
  * (recv blocks on socket, parsing is light), so PSRAM stack access overhead
  * is acceptable. This frees ~16KB internal SRAM for the audio engine,
- * lwIP and ESP-Hosted RPC tasks. */
+ * lwIP and ESP-Hosted RPC tasks. Exception: rtsp_client_task needs an
+ * internal-RAM stack because SET_PARAMETER persists parameters to NVS and
+ * flash writes disable cache (see allocation in rtsp_server_accept_loop). */
 #define RTSP_STACK_SIZE 8192
 /* Client stack must be 8KB: the control task now also drives rtx_start()
  * (malloc + semaphore + xTaskCreateStatic) and the disconnect cleanup
  * (heap_caps_free/vSemaphoreDelete + several ESP_LOG calls). The log
  * formatter (_vfiprintf_r) alone needs ~500B; combined with the 768B
  * response buffers in handle_describe, 4KB overflowed (seen as
- * "stack overflow in task rtsp_client" during TEARDOWN). PSRAM-backed,
- * so internal SRAM is untouched — matching esp32p4-uvc-video's 8KB. */
+ * "stack overflow in task rtsp_client" during TEARDOWN). */
 #define RTSP_CLIENT_STACK_SIZE 8192
 #define RTSP_TASK_PRIO 10
-/* Max simultaneous RTSP control connections. With PSRAM stacks this is no
- * longer bounded by internal SRAM; 4 allows multiple viewers. */
+/* Max simultaneous RTSP control connections (4 x 8KB internal stacks for
+ * rtsp_client_task, remaining stacks in PSRAM). */
 #define RTSP_MAX_CLIENTS 4
 
 /* RTSP session state */
@@ -1017,10 +1018,15 @@ static void rtsp_server_task(void* arg) {
             continue;
         }
 
-        /* Allocate client stack in PSRAM to preserve internal SRAM. */
-        c->stack = heap_caps_malloc(RTSP_CLIENT_STACK_SIZE * sizeof(StackType_t), MALLOC_CAP_SPIRAM);
+        /* Client stack MUST be in internal RAM: handle_set_parameter() calls
+         * video_rtsp_params_save() -> nvs_commit(), and flash programming
+         * disables cache via spi_flash_disable_interrupts_caches_and_other_cpu,
+         * which asserts esp_task_stack_is_sane_cache_disabled() if the running
+         * task's stack is in PSRAM. Other RTSP task stacks stay in PSRAM. */
+        c->stack = heap_caps_malloc(RTSP_CLIENT_STACK_SIZE * sizeof(StackType_t),
+                                    MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         if (!c->stack) {
-            ESP_LOGE(TAG, "Client stack alloc failed (PSRAM)");
+            ESP_LOGE(TAG, "Client stack alloc failed (internal RAM)");
             xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
             c->in_use = false;
             c->client_fd = -1;
