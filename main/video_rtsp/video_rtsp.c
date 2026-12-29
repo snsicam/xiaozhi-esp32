@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * RTSP video pipeline:
- *   /dev/video0 (YUV420 1280x960)
+ *   /dev/video0 (YUV420 1920x1080)
  *     -> [sub enabled] PPA SRM hardware scale 0.5x (640x480)
  *     -> hardware H.264 single or dual encoder
  *     -> rtsp_server_broadcast_h264(stream)
@@ -20,6 +20,7 @@
 #include "esp_h264_alloc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -39,13 +40,25 @@ static const char* TAG = "video_rtsp";
 /* Per-second encoder throughput stats: distinguish encoder starvation from
  * RTP TX backpressure. Updated by pipeline tasks, snapshotted in encode_task. */
 static uint32_t s_enc_frames;
+static uint32_t s_cap_frames;
+static uint32_t s_dq_us;
+static uint32_t s_dq_cnt;
+static uint32_t s_ppa_us;
+static uint32_t s_enc_us;
 static uint32_t s_enc_bytes[VIDEO_RTSP_STREAM_COUNT];
 static volatile uint32_t s_enc_queue_drops;
 static uint32_t s_prev_tx_drops;
 static uint32_t s_prev_rtp_fails;
 static TickType_t s_enc_stats_tick;
 
-_Static_assert(PIPELINE_SLOTS == 2, "Camera and PPA slot counts must match");
+/* Encode pacing: the sensor runs at 30fps while the encoder is configured
+ * for s_capture_fps (20 by default). Pacing at the encoder output keeps the
+ * actual frame cadence aligned with h264_rc's bits_per_frame = bitrate / fps,
+ * so real bitrate stays at the configured value instead of overflowing WiFi. */
+static volatile uint8_t s_capture_fps = 20;
+static int64_t s_next_enc_us;
+
+_Static_assert(PIPELINE_SLOTS >= 2, "At least two pipeline slots are required");
 
 static SemaphoreHandle_t s_camera_lock;
 static SemaphoreHandle_t s_pipeline_mutex;
@@ -169,8 +182,15 @@ static TaskHandle_t create_pinned_static(TaskFunction_t fn, const char* name, St
 static void capture_task(void* arg) {
     (void)arg;
     while (s_pipeline_run) {
+        /* Capture as soon as a frame is ready. Pacing belongs at the encoder
+         * output: delaying DQBUF here leaves no ready V4L2 buffer and makes
+         * every dequeue wait ~40ms for the next sensor frame. */
         uint32_t buf_idx = 0, bytesused = 0;
-        if (camera_dequeue(&s_camera, &buf_idx, &bytesused) != ESP_OK) {
+        int64_t dq_start = esp_timer_get_time();
+        esp_err_t dq_ret = camera_dequeue(&s_camera, &buf_idx, &bytesused);
+        s_dq_us += (uint32_t)(esp_timer_get_time() - dq_start);
+        s_dq_cnt++;
+        if (dq_ret != ESP_OK) {
             if (!s_pipeline_run) {
                 break;
             }
@@ -185,15 +205,24 @@ static void capture_task(void* arg) {
             (void)camera_enqueue(&s_camera, buf_idx);
             continue;
         }
+        s_cap_frames++;
         uint8_t slot = (uint8_t)buf_idx;
 #if CONFIG_RTSP_SUB_STREAM_ENABLE
         if (xQueueSend(s_ppa_q, &slot, pdMS_TO_TICKS(50)) != pdTRUE) {
-#else
-        if (xQueueSend(s_enc_q, &slot, pdMS_TO_TICKS(50)) != pdTRUE) {
-#endif
             s_enc_queue_drops++;
             (void)camera_enqueue(&s_camera, buf_idx);
         }
+#else
+        /* Single-slot mailbox: keep only the newest frame pending, so a
+         * 20fps encoder never consumes a stale frame while the sensor runs
+         * at 30fps. Return the displaced buffer to V4L2 immediately. */
+        uint8_t old_slot = 0;
+        if (xQueueReceive(s_enc_q, &old_slot, 0) == pdTRUE) {
+            (void)camera_enqueue(&s_camera, old_slot);
+            s_enc_queue_drops++;
+        }
+        (void)xQueueOverwrite(s_enc_q, &slot);
+#endif
     }
     s_cap_task = NULL;
     vTaskDelete(NULL);
@@ -210,8 +239,11 @@ static void ppa_task(void* arg) {
         if (!s_pipeline_run) {
             break;
         }
-        if (ppa_scaler_scale(s_scaler, s_camera.cap_buffer[slot], s_sub_buf[slot],
-                             s_sub_buf_len[slot]) != ESP_OK) {
+        int64_t ppa_start = esp_timer_get_time();
+        esp_err_t ppa_ret = ppa_scaler_scale(s_scaler, s_camera.cap_buffer[slot], s_sub_buf[slot],
+                                             s_sub_buf_len[slot]);
+        s_ppa_us += (uint32_t)(esp_timer_get_time() - ppa_start);
+        if (ppa_ret != ESP_OK) {
             (void)camera_enqueue(&s_camera, slot);
             continue;
         }
@@ -262,11 +294,32 @@ static void encode_task(void* arg) {
             }
         }
 
+        /* Wall-clock pacing at the encoder output. h264_rc.c computes
+         * bits_per_frame = bitrate / fps; if the pipeline encodes faster than
+         * the configured fps, actual bitrate scales up and overflows the
+         * ESP32-C5 WiFi TX queue (errno 105 = ENOBUFS). */
+        uint8_t target_fps = s_capture_fps ? s_capture_fps : 20;
+        int64_t period_us = 1000000 / target_fps;
+        int64_t now_us = esp_timer_get_time();
+        if (s_next_enc_us == 0 || s_next_enc_us < now_us - period_us) {
+            s_next_enc_us = now_us;
+        }
+        int64_t wait_us = s_next_enc_us - now_us;
+        if (wait_us > 0) {
+            vTaskDelay(pdMS_TO_TICKS(wait_us / 1000));
+        }
+        s_next_enc_us += period_us;
+        if (!s_pipeline_run) {
+            (void)camera_enqueue(&s_camera, slot);
+            break;
+        }
+
         /* V4L2 DMA wrote the main frame; invalidate before the encoder reads it. */
         ppa_scaler_invalidate_cache(s_camera.cap_buffer[slot],
                                     s_encoder.in_len[VIDEO_RTSP_STREAM_MAIN]);
 
         uint32_t len0 = 0, len1 = 0;
+        int64_t enc_start = esp_timer_get_time();
         esp_err_t ret = dual_encoder_encode_pair(&s_encoder, s_camera.cap_buffer[slot],
 #if CONFIG_RTSP_SUB_STREAM_ENABLE
                                                  s_sub_buf[slot],
@@ -274,6 +327,7 @@ static void encode_task(void* arg) {
                                                  NULL,
 #endif
                                                  &len0, &len1);
+        s_enc_us += (uint32_t)(esp_timer_get_time() - enc_start);
         (void)camera_enqueue(&s_camera, slot);
 
         if (ret != ESP_OK) {
@@ -300,23 +354,45 @@ static void encode_task(void* arg) {
         uint32_t elapsed_ms = pdTICKS_TO_MS(now - s_enc_stats_tick);
         if (elapsed_ms >= ENC_STATS_INTERVAL_MS) {
             uint32_t frames = s_enc_frames;
+            uint32_t cap_frames = s_cap_frames;
+            uint32_t dq_us = s_dq_us;
+            uint32_t dq_cnt = s_dq_cnt;
+            uint32_t ppa_us = s_ppa_us;
+            uint32_t enc_us = s_enc_us;
             uint32_t bytes0 = s_enc_bytes[VIDEO_RTSP_STREAM_MAIN];
-            uint32_t bytes1 = s_enc_bytes[VIDEO_RTSP_STREAM_SUB];
+            uint32_t bytes1 = 0;
+            uint32_t sub_enc_us = 0;
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+            bytes1 = s_enc_bytes[VIDEO_RTSP_STREAM_SUB];
+            sub_enc_us = s_encoder.enc_us[VIDEO_RTSP_STREAM_SUB];
+#endif
             uint32_t qdrop = s_enc_queue_drops;
             uint32_t tx_drops = rtsp_server_get_tx_drops();
             uint32_t rtp_fails = rtp_send_fail_count();
             s_enc_frames = 0;
+            s_cap_frames = 0;
+            s_dq_us = 0;
+            s_dq_cnt = 0;
+            s_ppa_us = 0;
+            s_enc_us = 0;
             s_enc_bytes[VIDEO_RTSP_STREAM_MAIN] = 0;
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
             s_enc_bytes[VIDEO_RTSP_STREAM_SUB] = 0;
+#endif
             s_enc_queue_drops = 0;
             s_enc_stats_tick = now;
             float sec = elapsed_ms / 1000.0f;
+            float div = frames ? (float)frames : 1.0f;
             ESP_LOGI(TAG,
-                     "enc stats: fps=%.1f main=%.0fkbps (avg=%luB) sub=%.0fkbps qdrop=%lu "
-                     "txdrop=%lu rtp_fail=%lu/%lu",
+                     "enc stats: cap=%.1f dq=%.1fms fps=%.1f main=%.0fkbps (avg=%luB) sub=%.0fkbps "
+                     "ppa=%.1fms enc=%.1fms (m=%.1f s=%.1f) qdrop=%lu txdrop=%lu rtp_fail=%lu/%lu",
+                     cap_frames / sec, dq_cnt ? dq_us / 1000.0f / dq_cnt : 0.0f,
                      frames / sec, bytes0 * 8.0f / 1000.0f / sec,
                      frames ? (unsigned long)(bytes0 / frames) : 0UL, bytes1 * 8.0f / 1000.0f / sec,
-                     (unsigned long)qdrop, (unsigned long)(tx_drops - s_prev_tx_drops),
+                     ppa_us / 1000.0f / div, enc_us / 1000.0f / div,
+                     s_encoder.enc_us[VIDEO_RTSP_STREAM_MAIN] / 1000.0f,
+                     sub_enc_us / 1000.0f, (unsigned long)qdrop,
+                     (unsigned long)(tx_drops - s_prev_tx_drops),
                      (unsigned long)(rtp_fails - s_prev_rtp_fails), (unsigned long)rtp_fails);
             s_prev_tx_drops = tx_drops;
             s_prev_rtp_fails = rtp_fails;
@@ -398,6 +474,7 @@ static void pipeline_start(void) {
     video_rtsp_camera_unlock();
 
     s_pipeline_run = true;
+    s_next_enc_us = 0;
     if (alloc_pipeline_stacks() != pdPASS ||
         !(s_cap_task = create_pinned_static(capture_task, "rtsp_cap", s_cap_stack, &s_cap_tcb, 1)) ||
 #if CONFIG_RTSP_SUB_STREAM_ENABLE
@@ -514,6 +591,9 @@ esp_err_t video_rtsp_set_params(uint8_t stream, const video_rtsp_enc_params_t* i
     }
     if (in->fps != old.fps) {
         s_pending.fps[stream] = true;
+        if (stream == VIDEO_RTSP_STREAM_MAIN) {
+            s_capture_fps = in->fps;
+        }
     }
     if (in->qp_min != old.qp_min || in->qp_max != old.qp_max) {
         s_reconfigure_pending = true;
@@ -594,8 +674,31 @@ esp_err_t video_rtsp_start(i2c_master_bus_handle_t i2c_bus) {
                         "mutex create failed");
 
     (void)video_rtsp_params_load(s_params);
+    s_capture_fps = s_params[VIDEO_RTSP_STREAM_MAIN].fps;
     memset(&s_pending, 0, sizeof(s_pending));
     s_reconfigure_pending = false;
+
+    /* Print effective encoder parameters (Kconfig defaults + NVS overrides)
+     * and the sub-stream switch so startup logs show what was actually built. */
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+    ESP_LOGI(TAG,
+             "Encoder params: sub=ON main=%dx%d %lubps gop=%u fps=%u qp=%u-%u | "
+             "sub=%dx%d %lubps gop=%u fps=%u qp=%u-%u",
+             CONFIG_RTSP_CAMERA_WIDTH, CONFIG_RTSP_CAMERA_HEIGHT,
+             (unsigned long)s_params[VIDEO_RTSP_STREAM_MAIN].bitrate,
+             s_params[VIDEO_RTSP_STREAM_MAIN].gop, s_params[VIDEO_RTSP_STREAM_MAIN].fps,
+             s_params[VIDEO_RTSP_STREAM_MAIN].qp_min, s_params[VIDEO_RTSP_STREAM_MAIN].qp_max,
+             CONFIG_RTSP_SUB_STREAM_WIDTH, CONFIG_RTSP_SUB_STREAM_HEIGHT,
+             (unsigned long)s_params[VIDEO_RTSP_STREAM_SUB].bitrate,
+             s_params[VIDEO_RTSP_STREAM_SUB].gop, s_params[VIDEO_RTSP_STREAM_SUB].fps,
+             s_params[VIDEO_RTSP_STREAM_SUB].qp_min, s_params[VIDEO_RTSP_STREAM_SUB].qp_max);
+#else
+    ESP_LOGI(TAG, "Encoder params: sub=OFF main=%dx%d %lubps gop=%u fps=%u qp=%u-%u",
+             CONFIG_RTSP_CAMERA_WIDTH, CONFIG_RTSP_CAMERA_HEIGHT,
+             (unsigned long)s_params[VIDEO_RTSP_STREAM_MAIN].bitrate,
+             s_params[VIDEO_RTSP_STREAM_MAIN].gop, s_params[VIDEO_RTSP_STREAM_MAIN].fps,
+             s_params[VIDEO_RTSP_STREAM_MAIN].qp_min, s_params[VIDEO_RTSP_STREAM_MAIN].qp_max);
+#endif
 
     /* Zero-initialised statics have cap_fd=0 (stdin), not -1. The
      * pipeline_start() guard `if (s_camera.cap_fd < 0)` would then skip
@@ -646,7 +749,11 @@ esp_err_t video_rtsp_start(i2c_master_bus_handle_t i2c_bus) {
 
     s_ppa_q = xQueueCreate(PIPELINE_SLOTS, sizeof(uint8_t));
 #endif
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
     s_enc_q = xQueueCreate(PIPELINE_SLOTS, sizeof(uint8_t));
+#else
+    s_enc_q = xQueueCreate(1, sizeof(uint8_t));
+#endif
     if (!s_enc_q
 #if CONFIG_RTSP_SUB_STREAM_ENABLE
         || !s_ppa_q

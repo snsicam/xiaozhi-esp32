@@ -37,6 +37,7 @@ typedef struct {
     uint8_t *out_buf[VIDEO_RTSP_STREAM_COUNT];
     uint32_t out_buf_len[VIDEO_RTSP_STREAM_COUNT];
     uint32_t in_len[VIDEO_RTSP_STREAM_COUNT];
+    uint32_t enc_us[VIDEO_RTSP_STREAM_COUNT]; /* last process_one duration */
     uint8_t expected_idx;
 } dual_encoder_t;
 

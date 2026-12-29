@@ -19,7 +19,7 @@ extern "C" {
 #define RTSP_STREAM_MAIN 0
 #define RTSP_STREAM_SUB 1
 #define RTSP_STREAM_COUNT VIDEO_RTSP_STREAM_COUNT
-#define RTSP_DEFAULT_FPS 30
+#define RTSP_DEFAULT_FPS 20
 
 /**
  * @brief Called on the transition between no PLAYING clients and >=1 PLAYING client.

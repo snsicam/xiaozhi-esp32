@@ -41,7 +41,7 @@ void video_rtsp_params_defaults(video_rtsp_enc_params_t params[VIDEO_RTSP_STREAM
     params[VIDEO_RTSP_STREAM_MAIN] = (video_rtsp_enc_params_t) {
         .bitrate = CONFIG_RTSP_H264_BITRATE,
         .gop     = CONFIG_RTSP_H264_I_PERIOD,
-        .fps     = 30,
+        .fps     = 20,
         .qp_min  = CONFIG_RTSP_H264_MIN_QP,
         .qp_max  = CONFIG_RTSP_H264_MAX_QP,
     };
@@ -49,7 +49,7 @@ void video_rtsp_params_defaults(video_rtsp_enc_params_t params[VIDEO_RTSP_STREAM
     params[VIDEO_RTSP_STREAM_SUB] = (video_rtsp_enc_params_t) {
         .bitrate = CONFIG_RTSP_SUB_STREAM_BITRATE,
         .gop     = CONFIG_RTSP_H264_I_PERIOD,
-        .fps     = 30,
+        .fps     = 20,
         .qp_min  = CONFIG_RTSP_SUB_STREAM_MIN_QP,
         .qp_max  = CONFIG_RTSP_SUB_STREAM_MAX_QP,
     };

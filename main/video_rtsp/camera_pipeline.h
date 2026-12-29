@@ -14,13 +14,17 @@
 extern "C" {
 #endif
 
-#define CAM_BUFFER_COUNT    2
+/* Three V4L2 buffers: the encoder holds one while pacing/encoding (~38ms at
+ * 1080p), the ISP fills another, and capture can still dequeue a ready frame
+ * without stalling on the next sensor frame. With only 2, DQBUF waits for the
+ * encoder to release its buffer and quantises the capture cadence. */
+#define CAM_BUFFER_COUNT    3
 #define ISP_NUM_PROFILES    6
 
-/* Native sensor capture resolution (RAW10 1280x960 binning 45fps).
- * Keep in sync with CONFIG_RTSP_CAMERA_WIDTH / CONFIG_RTSP_CAMERA_HEIGHT. */
-#define CAMERA_CAPTURE_WIDTH   1280
-#define CAMERA_CAPTURE_HEIGHT  960
+/* Native sensor capture resolution (RAW10 1920x1080 30fps).
+ * ISP VIDIOC_S_FMT requires the requested size to match the sensor mode. */
+#define CAMERA_CAPTURE_WIDTH   CONFIG_RTSP_CAMERA_WIDTH
+#define CAMERA_CAPTURE_HEIGHT  CONFIG_RTSP_CAMERA_HEIGHT
 
 typedef struct {
     int cap_fd;                             /* V4L2 capture device fd (/dev/video0) */

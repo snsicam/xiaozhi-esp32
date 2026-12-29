@@ -11,6 +11,7 @@
 #include "esp_h264_enc_param.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include <string.h>
 
 static const char *TAG = "rtsp_enc";
@@ -47,9 +48,11 @@ esp_err_t dual_encoder_init(const dual_encoder_config_t *cfg, dual_encoder_t *en
     const dual_encoder_stream_cfg_t *sub = &cfg->stream[VIDEO_RTSP_STREAM_SUB];
     ESP_RETURN_ON_FALSE(main->gop == sub->gop, ESP_ERR_INVALID_ARG, TAG,
                         "dual streams must use the same GOP");
-    ESP_RETURN_ON_FALSE((main->width & 0xF) == 0 && (main->height & 0xF) == 0 &&
-                        (sub->width & 0xF) == 0 && (sub->height & 0xF) == 0,
-                        ESP_ERR_INVALID_ARG, TAG, "encoder dimensions must be multiples of 16");
+    /* Hardware encodes in 16x16 macroblocks (1080 pads to 1088 internally),
+     * so width must be 16-aligned while height only needs to be even. */
+    ESP_RETURN_ON_FALSE((main->width & 0xF) == 0 && (main->height & 0x1) == 0 &&
+                        (sub->width & 0xF) == 0 && (sub->height & 0x1) == 0,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid encoder dimensions");
 
     esp_h264_enc_cfg_dual_hw_t enc_cfg = { 0 };
     fill_enc_cfg(&enc_cfg.cfg0, main);
@@ -61,8 +64,8 @@ esp_err_t dual_encoder_init(const dual_encoder_config_t *cfg, dual_encoder_t *en
         return ESP_FAIL;
     }
 #else
-    ESP_RETURN_ON_FALSE((main->width & 0xF) == 0 && (main->height & 0xF) == 0,
-                        ESP_ERR_INVALID_ARG, TAG, "encoder dimensions must be multiples of 16");
+    ESP_RETURN_ON_FALSE((main->width & 0xF) == 0 && (main->height & 0x1) == 0,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid encoder dimensions");
 
     esp_h264_enc_cfg_hw_t enc_cfg;
     fill_enc_cfg(&enc_cfg, main);
@@ -76,7 +79,11 @@ esp_err_t dual_encoder_init(const dual_encoder_config_t *cfg, dual_encoder_t *en
     for (int i = 0; i < VIDEO_RTSP_STREAM_COUNT; i++) {
         const dual_encoder_stream_cfg_t *sc = &cfg->stream[i];
         enc->in_len[i] = (uint32_t)sc->width * sc->height * 3 / 2;
-        enc->out_buf[i] = alloc_bitstream_buf(enc->in_len[i], &enc->out_buf_len[i]);
+        /* Bitstream only needs one coded frame, not one raw YUV frame. At
+         * 1920x1080/30fps an IDR frame can reach several hundred KB, so give
+         * the main stream 1MB (vs 3.1MB raw) to avoid bitstream overflow. */
+        uint32_t need = (i == VIDEO_RTSP_STREAM_MAIN) ? (1024 * 1024) : (256 * 1024);
+        enc->out_buf[i] = alloc_bitstream_buf(need, &enc->out_buf_len[i]);
         if (!enc->out_buf[i]) {
             ESP_LOGE(TAG, "bitstream buffer %d alloc failed (%lu bytes)",
                      i, (unsigned long)enc->in_len[i]);
@@ -137,7 +144,9 @@ esp_err_t dual_encoder_encode_pair(dual_encoder_t *enc,
         .raw_data = { .buffer = enc->out_buf[VIDEO_RTSP_STREAM_MAIN],
                       .len = enc->out_buf_len[VIDEO_RTSP_STREAM_MAIN] },
     };
+    int64_t t0 = esp_timer_get_time();
     esp_h264_err_t ret = esp_h264_enc_process(enc->single_handle, &in0, &out0);
+    enc->enc_us[0] = (uint32_t)(esp_timer_get_time() - t0);
     if (ret == ESP_H264_ERR_OVERFLOW) {
         ESP_LOGW(TAG, "bitstream overflow, dropping frame");
         return ESP_OK;
@@ -169,8 +178,12 @@ esp_err_t dual_encoder_encode_pair(dual_encoder_t *enc,
 
     /* Strict 0, 1 alternation even if stream 0 overflows: the library keeps its
      * internal 0/1 toggle in sync and forces the next pair to IDR. */
+    int64_t t0 = esp_timer_get_time();
     esp_h264_err_t ret0 = esp_h264_enc_dual_process_one(enc->dual_handle, 0, &in0, &out0);
+    enc->enc_us[0] = (uint32_t)(esp_timer_get_time() - t0);
+    int64_t t1 = esp_timer_get_time();
     esp_h264_err_t ret1 = esp_h264_enc_dual_process_one(enc->dual_handle, 1, &in1, &out1);
+    enc->enc_us[1] = (uint32_t)(esp_timer_get_time() - t1);
 
     if (ret0 == ESP_H264_ERR_OVERFLOW || ret1 == ESP_H264_ERR_OVERFLOW) {
         ESP_LOGW(TAG, "bitstream overflow (ret0=%d ret1=%d), dropping frame pair",

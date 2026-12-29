@@ -6,7 +6,7 @@
  * Minimal RTSP 1.0 server (RFC 2326) for dual-stream H.264 over RTP.
  *
  * URLs:
- *   rtsp://<ip>/ch0/stream0  main stream (1280x960)
+ *   rtsp://<ip>/ch0/stream0  main stream (1920x1080)
  *   rtsp://<ip>/ch0/stream1  sub stream  (640x480)
  *
  * Up to RTSP_MAX_CLIENTS concurrent clients with UDP unicast RTP transport.
@@ -64,9 +64,9 @@ typedef enum {
     RTSP_STATE_PLAYING,
 } rtsp_state_t;
 
-/* Max H.264 frame size for the per-client TX copy buffer (256KB covers a
- * 1280x960 IDR frame). Mirrors esp32p4-uvc-video's RTSP_FRAME_BUF_SIZE. */
-#define RTSP_FRAME_BUF_SIZE (256 * 1024)
+/* Max H.264 frame size for the per-client TX copy buffer (1MB covers a
+ * 1920x1080 IDR frame; oversized frames would be truncated on send). */
+#define RTSP_FRAME_BUF_SIZE (1024 * 1024)
 
 /* Per-client RTSP + RTP session */
 typedef struct {
@@ -706,7 +706,11 @@ static void __attribute__((noinline)) handle_set_parameter(rtsp_client_t* c, int
         }
     }
 
-    if (upd.mask[0] == 0 && upd.mask[1] == 0 && !upd.force_idr) {
+    bool any_param = false;
+    for (int i = 0; i < VIDEO_RTSP_STREAM_COUNT; i++) {
+        any_param |= (upd.mask[i] != 0);
+    }
+    if (!any_param && !upd.force_idr) {
         handle_keepalive(fd, cseq, c->session_id);
         return;
     }
