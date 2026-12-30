@@ -127,15 +127,18 @@ dependencies:
     rules:
     - if: target in [esp32p4]
   espressif/esp_hosted:
-    # 钉死到 2.12.x 对齐 C5 协处理器出厂固件 2.12.0，避免 Host 2.13.x 与 Co-proc 2.12.0 版本不匹配导致扫描 RPC 返回空。
-    # 若以后重烧了 C5 的 2.13.x slave 固件，可改回 ^2.12.11。
-    version: ~2.12.11
+    # 与 C5 协处理器 slave 固件保持同版本（2.13.x）；Host/Co-proc 版本不匹配会导致扫描 RPC 返回空。
+    version: "2.13.1"
     rules:
     - if: target in [esp32h2, esp32p4]
   espressif/esp_wifi_remote:
     version: ^1.6.5
     rules:
     - if: target in [esp32p4]
+  espressif/network_provisioning:
+    version: "1.5.0"
+    rules:
+    - if: target == esp32p4
   espfriends/servo_dog_ctrl:
     version: ^0.2.0
     rules:

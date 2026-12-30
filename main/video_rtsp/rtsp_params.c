@@ -15,6 +15,10 @@
 
 static const char *TAG = "rtsp_params";
 static const char *NVS_NAMESPACE = "rtsp_video";
+/* Bump when compile-time encoder defaults (bitrate/GOP/QP) change so devices
+ * with persisted parameters migrate cleanly instead of keeping old QP bounds. */
+static const char *NVS_VERSION_KEY = "params_ver";
+#define NVS_PARAMS_VERSION 4
 
 static const char *const s_keys[VIDEO_RTSP_STREAM_COUNT][5] = {
     { "main_bitrate", "main_gop", "main_fps", "main_qp_min", "main_qp_max" },
@@ -41,7 +45,7 @@ void video_rtsp_params_defaults(video_rtsp_enc_params_t params[VIDEO_RTSP_STREAM
     params[VIDEO_RTSP_STREAM_MAIN] = (video_rtsp_enc_params_t) {
         .bitrate = CONFIG_RTSP_H264_BITRATE,
         .gop     = CONFIG_RTSP_H264_I_PERIOD,
-        .fps     = 20,
+        .fps     = 30,
         .qp_min  = CONFIG_RTSP_H264_MIN_QP,
         .qp_max  = CONFIG_RTSP_H264_MAX_QP,
     };
@@ -49,7 +53,7 @@ void video_rtsp_params_defaults(video_rtsp_enc_params_t params[VIDEO_RTSP_STREAM
     params[VIDEO_RTSP_STREAM_SUB] = (video_rtsp_enc_params_t) {
         .bitrate = CONFIG_RTSP_SUB_STREAM_BITRATE,
         .gop     = CONFIG_RTSP_H264_I_PERIOD,
-        .fps     = 20,
+        .fps     = 30,
         .qp_min  = CONFIG_RTSP_SUB_STREAM_MIN_QP,
         .qp_max  = CONFIG_RTSP_SUB_STREAM_MAX_QP,
     };
@@ -78,6 +82,15 @@ esp_err_t video_rtsp_params_load(video_rtsp_enc_params_t params[VIDEO_RTSP_STREA
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "nvs_open(%s) failed: %s", NVS_NAMESPACE, esp_err_to_name(err));
         return err;
+    }
+
+    int32_t version = 0;
+    if (nvs_get_i32(handle, NVS_VERSION_KEY, &version) != ESP_OK ||
+        version != NVS_PARAMS_VERSION) {
+        ESP_LOGI(TAG, "NVS params version %ld != %d, migrating to new defaults",
+                 (long)version, NVS_PARAMS_VERSION);
+        nvs_close(handle);
+        return video_rtsp_params_save(params);
     }
 
     for (int i = 0; i < VIDEO_RTSP_STREAM_COUNT; i++) {
@@ -139,7 +152,10 @@ esp_err_t video_rtsp_params_save(const video_rtsp_enc_params_t params[VIDEO_RTSP
         }
     }
 
-    err = nvs_commit(handle);
+    err = nvs_set_i32(handle, NVS_VERSION_KEY, NVS_PARAMS_VERSION);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
     nvs_close(handle);
     return err;
 }

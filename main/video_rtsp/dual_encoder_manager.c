@@ -86,7 +86,7 @@ esp_err_t dual_encoder_init(const dual_encoder_config_t *cfg, dual_encoder_t *en
         enc->out_buf[i] = alloc_bitstream_buf(need, &enc->out_buf_len[i]);
         if (!enc->out_buf[i]) {
             ESP_LOGE(TAG, "bitstream buffer %d alloc failed (%lu bytes)",
-                     i, (unsigned long)enc->in_len[i]);
+                     i, (unsigned long)need);
             dual_encoder_deinit(enc);
             return ESP_ERR_NO_MEM;
         }

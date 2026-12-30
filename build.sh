@@ -134,6 +134,7 @@ XiaoZhi 固件便捷构建脚本（默认 ESP-IDF v6.1.1，默认板子：微雪
   ./build.sh list [--json]                 列出所有支持的板子与变体
   ./build.sh flash [monitor] [-p /dev/ttyUSBx]
                                            烧录到设备；带 monitor 则烧录后自动启动 espflash 监控
+  ./build.sh erase-nvs [-p /dev/ttyUSBx]   擦除 NVS 分区（清除已保存 WiFi/RTSP 参数，按当前分区表定位）
   ./build.sh monitor [-p /dev/ttyUSBx]     串口监视（espflash）
   ./build.sh menuconfig                     图形化配置
   ./build.sh clean                         完全清理（idf.py fullclean）
@@ -162,7 +163,7 @@ EOF
 ################################################################################
 cmd="${1:-}"
 # 已知子命令白名单；不在白名单（含空、或直接带选项）时默认走 build
-KNOWN_CMDS="list build flash monitor menuconfig clean shell"
+KNOWN_CMDS="list build flash erase-nvs monitor menuconfig clean shell"
 is_known=false
 for k in $KNOWN_CMDS; do
     if [ "$cmd" = "$k" ]; then is_known=true; break; fi
@@ -269,6 +270,82 @@ case "$cmd" in
             echo "[INFO] 启动 espflash monitor ..."
             exec espflash monitor --port "$port" --baud 115200
         fi
+        ;;
+
+    erase-nvs)
+        shift
+        activate_idf
+        # 自动探测串口
+        port=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -p|--port) port="$2"; shift ;;
+                --port=*) port="${1#--port=}" ;;
+            esac
+            shift
+        done
+        if [ -z "$port" ]; then
+            for d in /dev/ttyACM0 /dev/ttyUSB0 /dev/ttyACM* /dev/ttyUSB*; do
+                [ -e "$d" ] && port="$d" && break
+            done
+        fi
+        if [ -z "$port" ]; then
+            echo "[ERROR] 未发现串口设备，请用 ./build.sh erase-nvs -p /dev/ttyUSBx 指定" >&2
+            exit 1
+        fi
+        # 从当前 sdkconfig 指定的分区表解析 nvs 分区偏移与大小，避免不同容量分区表写错地址
+        partition_csv="$(sed -n 's/^CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="\(.*\)"$/\1/p' sdkconfig 2>/dev/null || true)"
+        if [ -z "$partition_csv" ]; then
+            partition_csv="$(sed -n 's/^CONFIG_PARTITION_TABLE_FILENAME="\(.*\)"$/\1/p' sdkconfig 2>/dev/null || true)"
+        fi
+        partition_csv="${partition_csv:-partitions/v2/16m.csv}"
+        table_offset="$(sed -n 's/^CONFIG_PARTITION_TABLE_OFFSET=\(.*\)$/\1/p' sdkconfig 2>/dev/null || true)"
+        table_offset="${table_offset:-0x8000}"
+        if [ ! -f "$partition_csv" ]; then
+            echo "[ERROR] 分区表文件不存在: $partition_csv" >&2
+            exit 1
+        fi
+        read -r nvs_offset nvs_size < <(python3 - "$partition_csv" "$table_offset" <<'PY'
+import re, sys
+
+def parse_num(s, default=None):
+    s = s.strip()
+    if not s:
+        return default
+    m = re.fullmatch(r"0x([0-9a-fA-F]+)", s)
+    if m:
+        return int(m.group(1), 16)
+    m = re.fullmatch(r"(\d+)([KM]?)", s, re.I)
+    if m:
+        return int(m.group(1)) * {"": 1, "K": 1024, "M": 1024 * 1024}[m.group(2).upper()]
+    return None
+
+prev_end = parse_num(sys.argv[2], 0x8000)
+for raw in open(sys.argv[1], encoding="utf-8"):
+    line = raw.split("#", 1)[0].strip()
+    if not line:
+        continue
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 5:
+        continue
+    name, ptype, subtype, offset, size = parts[:5]
+    off = parse_num(offset, prev_end)
+    sz = parse_num(size)
+    if off is None or sz is None:
+        continue
+    prev_end = off + sz
+    if name == "nvs" and ptype == "data" and subtype == "nvs":
+        print(hex(off), hex(sz))
+        break
+PY
+        )
+        if [ -z "$nvs_offset" ] || [ -z "$nvs_size" ]; then
+            echo "[ERROR] 分区表 $partition_csv 中未找到 nvs 分区" >&2
+            exit 1
+        fi
+        echo "[INFO] 擦除 NVS 分区: offset=$nvs_offset size=$nvs_size, 串口: $port"
+        python -m esptool --chip "$IDF_TARGET" -p "$port" -b 460800 \
+            erase_region "$nvs_offset" "$nvs_size"
         ;;
 
     monitor)

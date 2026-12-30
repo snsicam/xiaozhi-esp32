@@ -48,10 +48,12 @@ static void cache_writeback(const void *addr, size_t len)
                           ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 }
 
+/* PPA SRM YUV420 requires even dimensions (not necessarily multiples of 16).
+ * E.g. 1920x1080 -> 960x540 with 0.5x scaling is valid. */
 static bool valid_yuv420_dim(uint32_t w, uint32_t h)
 {
     return w >= PPA_MIN_DIM && h >= PPA_MIN_DIM &&
-           (w & 0xF) == 0 && (h & 0xF) == 0;
+           (w & 1U) == 0 && (h & 1U) == 0;
 }
 
 static bool valid_srm_ratio(uint32_t src, uint32_t dst, uint32_t *frag_out)
@@ -80,7 +82,7 @@ esp_err_t ppa_scaler_init(const ppa_scaler_config_t *cfg, ppa_scaler_handle_t *o
     ESP_RETURN_ON_FALSE(valid_yuv420_dim(cfg->src_width, cfg->src_height) &&
                         valid_yuv420_dim(cfg->dst_width, cfg->dst_height),
                         ESP_ERR_INVALID_ARG, TAG,
-                        "YUV420 dimensions must be multiples of 16 and >= %d", PPA_MIN_DIM);
+                        "YUV420 dimensions must be even and >= %d", PPA_MIN_DIM);
 
     uint32_t frag_x = 0, frag_y = 0;
     ESP_RETURN_ON_FALSE(valid_srm_ratio(cfg->src_width, cfg->dst_width, &frag_x) &&

@@ -19,7 +19,7 @@ extern "C" {
 #define RTSP_STREAM_MAIN 0
 #define RTSP_STREAM_SUB 1
 #define RTSP_STREAM_COUNT VIDEO_RTSP_STREAM_COUNT
-#define RTSP_DEFAULT_FPS 20
+#define RTSP_DEFAULT_FPS 30
 
 /**
  * @brief Called on the transition between no PLAYING clients and >=1 PLAYING client.
@@ -66,10 +66,23 @@ void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t 
 void rtsp_server_set_fps(uint8_t fps);
 
 /**
- * @brief Cumulative count of frames dropped because a client's rtx_task was
- *        still sending the previous frame (newest-wins backpressure).
+ * @brief Cumulative count of frames dropped because a client's TX queue
+ *        overflowed or a client resynchronised at the next IDR.
  */
 uint32_t rtsp_server_get_tx_drops(void);
+
+/**
+ * @brief Snapshot cumulative per-client RTP TX statistics.
+ */
+typedef struct {
+    uint32_t drops;        /* frames not enqueued/sent (overflow flush + IDR resync skips) */
+    uint32_t overflows;    /* per-client queue-full flush events */
+    uint32_t sent;         /* frames sent by rtx tasks */
+    uint32_t slow_frames;  /* frames whose RTP send took > 33 ms */
+    uint32_t max_send_us;  /* longest single-frame RTP send duration */
+} rtsp_tx_stats_t;
+
+void rtsp_server_get_tx_stats(rtsp_tx_stats_t* out);
 
 #ifdef __cplusplus
 }

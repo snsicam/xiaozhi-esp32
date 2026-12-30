@@ -19,6 +19,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -64,9 +65,31 @@ typedef enum {
     RTSP_STATE_PLAYING,
 } rtsp_state_t;
 
-/* Max H.264 frame size for the per-client TX copy buffer (1MB covers a
- * 1920x1080 IDR frame; oversized frames would be truncated on send). */
-#define RTSP_FRAME_BUF_SIZE (1024 * 1024)
+/* Per-client TX frame queue depth. A transient WiFi/SDIO stall (client power
+ * save, air retry, SDIO backpressure) can hold one rtx frame send past the
+ * 33ms frame period; with a single slot that dropped a whole P frame and
+ * corrupted every following P frame until the next IDR (visible mosaic).
+ * Four queued frames (~130ms at 30fps) absorb such jitter. */
+#define RTSP_TX_QUEUE_DEPTH 4
+
+/* Shared, reference-counted coded frame. Allocated per stream frame and
+ * referenced by every client queue it enters, so PSRAM cost is one copy per
+ * stream frame rather than one fixed 1MB buffer per client. */
+typedef struct {
+    uint32_t refcnt;
+    size_t len;
+    bool idr;
+    uint8_t data[];
+} rtsp_tx_frame_t;
+
+static void tx_frame_release(rtsp_tx_frame_t* f) {
+    if (!f) {
+        return;
+    }
+    if (__atomic_sub_fetch(&f->refcnt, 1, __ATOMIC_ACQ_REL) == 0) {
+        heap_caps_free(f);
+    }
+}
 
 /* Per-client RTSP + RTP session */
 typedef struct {
@@ -82,19 +105,20 @@ typedef struct {
     StaticTask_t tcb;
     /* ---- Per-client RTP TX path (decouples slow clients from encode_task) --
      *
-     * encode_task never calls sendto() directly. Instead it copies each
-     * coded frame into tx_buf (under tx_mutex, non-blocking) and gives
-     * tx_ready. The per-client rtx_task blocks on tx_ready, then sends
-     * tx_buf over RTP. A slow client (WiFi loss, TX ring pressure) only
-     * stalls its own rtx_task — the encode pipeline and every other client
-     * keep running at full frame rate. If rtx_task is still sending the
-     * previous frame when a new one arrives, broadcast() fails the
-     * non-blocking tx_mutex take and drops that frame (newest-wins, which
-     * is what you want for realtime: never queue stale frames). */
-    uint8_t* tx_buf;               /* PSRAM frame copy buffer */
-    size_t tx_len;                 /* valid bytes in tx_buf */
-    SemaphoreHandle_t tx_mutex;    /* protects tx_buf against encode_task */
-    SemaphoreHandle_t tx_ready;    /* binary: new frame available */
+     * encode_task never calls sendto() directly. Instead it allocates one
+     * shared rtsp_tx_frame_t per coded frame and enqueues it (non-blocking,
+     * under tx_mutex) into every subscribed client's ring queue, then gives
+     * tx_ready. The per-client rtx_task pops frames and sends them over RTP
+     * with no lock held during sendto(). A slow client only backs up its own
+     * queue. If the queue overflows, it is flushed and the client skips
+     * non-IDR frames until the next IDR, so the decoder never sees a broken
+     * P-frame reference chain. */
+    rtsp_tx_frame_t* tx_q[RTSP_TX_QUEUE_DEPTH];
+    uint8_t tx_head;               /* index of oldest queued frame */
+    uint8_t tx_count;              /* number of queued frames */
+    bool tx_wait_idr;              /* drop non-IDR until next keyframe */
+    SemaphoreHandle_t tx_mutex;    /* protects tx_q/tx_count/tx_wait_idr */
+    SemaphoreHandle_t tx_ready;    /* binary: frame queued */
     TaskHandle_t tx_task;
     StackType_t* tx_stack;         /* PSRAM stack for the TX task */
     StaticTask_t tx_tcb;
@@ -108,6 +132,22 @@ static struct {
 static volatile int s_playing_clients;
 static volatile uint32_t s_tx_drop_count;
 uint32_t rtsp_server_get_tx_drops(void) { return s_tx_drop_count; }
+static volatile uint32_t s_tx_queue_overflows;
+static volatile uint32_t s_tx_sent_frames;
+static volatile uint32_t s_tx_slow_frames;
+static volatile uint32_t s_tx_send_max_us;
+
+void rtsp_server_get_tx_stats(rtsp_tx_stats_t* out) {
+    if (!out) {
+        return;
+    }
+    out->drops = s_tx_drop_count;
+    out->overflows = s_tx_queue_overflows;
+    out->sent = s_tx_sent_frames;
+    out->slow_frames = s_tx_slow_frames;
+    out->max_send_us = s_tx_send_max_us;
+}
+
 static rtsp_playing_changed_cb s_on_playing_changed;
 static rtsp_param_handlers_t s_param_handlers;
 static void* s_on_playing_ctx;
@@ -135,43 +175,87 @@ static void notify_playing_changed(bool changed) {
     }
 }
 
-/* Per-client RTP TX task: blocks on tx_ready, then sends the buffered frame.
+/* Drop every queued frame for a client. Caller must hold c->tx_mutex. */
+static void tx_queue_flush_locked(rtsp_client_t* c) {
+    for (int i = 0; i < c->tx_count; i++) {
+        int idx = (c->tx_head + i) % RTSP_TX_QUEUE_DEPTH;
+        tx_frame_release(c->tx_q[idx]);
+        c->tx_q[idx] = NULL;
+    }
+    c->tx_head = 0;
+    c->tx_count = 0;
+}
+
+/* Per-client RTP TX task: sends queued frames in order without holding
+ * tx_mutex during sendto(), so encode_task never waits on a slow client.
  *
- * All sendto() work happens here, on this client's own task — never on
- * encode_task. A slow client (WiFi loss, TX ring pressure) only stalls
- * itself; encode_task and every other client keep running at full frame
- * rate. Exits when the client leaves PLAYING state or disconnects. */
+ * Exits when the client leaves PLAYING state or disconnects. */
 static void rtx_task(void* arg) {
     rtsp_client_t* c = (rtsp_client_t*)arg;
-    ESP_LOGI(TAG, "rtx_task started (session=%08lx)", (unsigned long)c->session_id);
-    while (c->in_use) {
+    uint32_t sid = c->session_id;
+    ESP_LOGI(TAG, "rtx_task started (session=%08lx)", (unsigned long)sid);
+    while (c->in_use && c->state == RTSP_STATE_PLAYING) {
         if (xSemaphoreTake(c->tx_ready, pdMS_TO_TICKS(500)) != pdTRUE) {
-            continue;  /* timeout: re-check c->in_use */
+            continue;  /* timeout: re-check state */
         }
-        if (!c->in_use || c->state != RTSP_STATE_PLAYING || !c->rtp.active) {
-            continue;
-        }
-        /* Snapshot the frame length under the brief tx_mutex. */
-        size_t len = 0;
-        if (xSemaphoreTake(c->tx_mutex, pdMS_TO_TICKS(10)) != pdTRUE) {
-            continue;
-        }
-        len = c->tx_len;
-        xSemaphoreGive(c->tx_mutex);
-        if (len > 0) {
-            (void)rtp_send_h264_frame(&c->rtp, c->tx_buf, len);
+        /* Drain every queued frame before blocking again; tx_ready is a
+         * binary semaphore re-given by broadcast() on each enqueue, so a
+         * frame arriving while we send cannot be missed. */
+        while (c->in_use && c->state == RTSP_STATE_PLAYING && c->rtp.active) {
+            rtsp_tx_frame_t* f = NULL;
+            xSemaphoreTake(c->tx_mutex, portMAX_DELAY);
+            if (c->tx_count > 0) {
+                f = c->tx_q[c->tx_head];
+                c->tx_q[c->tx_head] = NULL;
+                c->tx_head = (uint8_t)((c->tx_head + 1) % RTSP_TX_QUEUE_DEPTH);
+                c->tx_count--;
+            }
+            xSemaphoreGive(c->tx_mutex);
+            if (!f) {
+                break;
+            }
+            int64_t t0 = esp_timer_get_time();
+            esp_err_t send_ret = rtp_send_h264_frame(&c->rtp, f->data, f->len);
+            uint32_t send_us = (uint32_t)(esp_timer_get_time() - t0);
+            tx_frame_release(f);
+            s_tx_sent_frames++;
+            uint32_t prev_max = s_tx_send_max_us;
+            while (send_us > prev_max &&
+                   !__atomic_compare_exchange_n(&s_tx_send_max_us, &prev_max, send_us, false,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            }
+            /* A send longer than one frame period (~33ms at 30fps) explains a
+             * queue build-up; track how often it happens. */
+            if (send_us > 33000) {
+                s_tx_slow_frames++;
+            }
+            if (send_ret == ESP_FAIL) {
+                /* Frame was only partially transmitted, so the decoder lost
+                 * this reference frame. Every queued P frame depends on it;
+                 * flush and wait for the next natural IDR. Do not force an
+                 * extra IDR here: the failure means the link is congested and
+                 * an IDR burst would worsen it. */
+                xSemaphoreTake(c->tx_mutex, portMAX_DELAY);
+                s_tx_drop_count += c->tx_count;
+                tx_queue_flush_locked(c);
+                c->tx_wait_idr = true;
+                xSemaphoreGive(c->tx_mutex);
+            }
         }
     }
+    /* Free any frames left in the queue when leaving PLAYING. */
+    xSemaphoreTake(c->tx_mutex, portMAX_DELAY);
+    tx_queue_flush_locked(c);
+    xSemaphoreGive(c->tx_mutex);
+    /* Nothing below may touch c: setting tx_task=NULL lets the accept loop
+     * reclaim this slot's static PSRAM stack/TCB immediately. */
     c->tx_task = NULL;
-    ESP_LOGI(TAG, "rtx_task exited (session=%08lx)", (unsigned long)c->session_id);
+    ESP_LOGI(TAG, "rtx_task exited (session=%08lx)", (unsigned long)sid);
     vTaskDelete(NULL);
 }
 
-/* Allocate (once) the TX buffer + semaphores + task for a client. */
+/* Allocate (once) the TX queue semaphores + PSRAM stack + task for a client. */
 static void rtx_start(rtsp_client_t* c) {
-    if (!c->tx_buf) {
-        c->tx_buf = heap_caps_malloc(RTSP_FRAME_BUF_SIZE, MALLOC_CAP_SPIRAM);
-    }
     if (!c->tx_mutex) {
         c->tx_mutex = xSemaphoreCreateMutex();
     }
@@ -182,25 +266,51 @@ static void rtx_start(rtsp_client_t* c) {
         c->tx_stack = heap_caps_malloc(RTSP_CLIENT_STACK_SIZE * sizeof(StackType_t),
                                         MALLOC_CAP_SPIRAM);
     }
-    if (!c->tx_buf || !c->tx_mutex || !c->tx_ready || !c->tx_stack || c->tx_task) {
-        ESP_LOGW(TAG, "rtx_start: incomplete resources (buf=%p mtx=%p rd=%p stack=%p task=%p)",
-                 c->tx_buf, c->tx_mutex, c->tx_ready, c->tx_stack, c->tx_task);
+    if (!c->tx_mutex || !c->tx_ready || !c->tx_stack || c->tx_task) {
+        ESP_LOGW(TAG, "rtx_start: incomplete resources (mtx=%p rd=%p stack=%p task=%p)",
+                 c->tx_mutex, c->tx_ready, c->tx_stack, c->tx_task);
         return;
     }
     c->tx_task = xTaskCreateStatic(rtx_task, "rtx", RTSP_CLIENT_STACK_SIZE, c, RTSP_TASK_PRIO,
                                    c->tx_stack, &c->tx_tcb);
 }
 
+/* Return true when the Annex-B frame contains an IDR slice (NAL type 5). */
+static bool h264_contains_idr(const uint8_t* data, size_t len) {
+    for (size_t i = 0; i + 2 < len;) {
+        if (data[i] == 0 && data[i + 1] == 0) {
+            if (data[i + 2] == 1) {
+                if (i + 3 < len && (data[i + 3] & 0x1F) == 5) {
+                    return true;
+                }
+                i += 3;
+                continue;
+            }
+            if (i + 4 < len && data[i + 2] == 0 && data[i + 3] == 1) {
+                if ((data[i + 4] & 0x1F) == 5) {
+                    return true;
+                }
+                i += 4;
+                continue;
+            }
+        }
+        i++;
+    }
+    return false;
+}
+
 /* Send one H.264 frame to every PLAYING client subscribed to @p stream_id.
  *
- * Non-blocking: copies the frame into each client's tx_buf and signals it.
- * Does NOT call sendto() — that is the rtx_task's job. If a client's
- * rtx_task is still sending the previous frame (tx_mutex busy), that client
- * simply drops this frame (newest-wins) rather than stalling encode_task. */
+ * Non-blocking w.r.t. sending: one shared copy of the frame is allocated and
+ * its pointer enqueued into each matching client's TX ring; sendto() happens
+ * on each client's rtx_task. If a client's queue is full, the queue is
+ * flushed and that client resumes at the next IDR instead of decoding
+ * orphaned P frames. */
 void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t len) {
     if (stream_id >= RTSP_STREAM_COUNT || !frame || len == 0 || !s_rtsp.clients_mutex) {
         return;
     }
+    rtsp_tx_frame_t* f = NULL;
     xSemaphoreTake(s_rtsp.clients_mutex, portMAX_DELAY);
     for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
         rtsp_client_t* c = &s_rtsp.clients[i];
@@ -208,22 +318,54 @@ void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t 
               c->rtp.active)) {
             continue;
         }
-        if (!c->tx_buf || !c->tx_mutex || !c->tx_ready) {
+        if (!c->tx_mutex || !c->tx_ready || !c->tx_task) {
             continue;
         }
-        /* Non-blocking: if rtx_task is still sending the previous frame,
-         * drop this one for this client rather than stalling encode_task. */
-        if (xSemaphoreTake(c->tx_mutex, 0) != pdTRUE) {
-            s_tx_drop_count++;
-            continue;
+        if (!f) {
+            f = heap_caps_malloc(sizeof(*f) + len, MALLOC_CAP_SPIRAM);
+            if (!f) {
+                ESP_LOGW(TAG, "tx frame alloc failed (%u bytes)", (unsigned)len);
+                s_tx_drop_count++;
+                continue;
+            }
+            f->refcnt = 1;  /* producer reference */
+            f->len = len;
+            f->idr = h264_contains_idr(frame, len);
+            memcpy(f->data, frame, len);
         }
-        size_t copy_len = len > RTSP_FRAME_BUF_SIZE ? RTSP_FRAME_BUF_SIZE : len;
-        memcpy(c->tx_buf, frame, copy_len);
-        c->tx_len = copy_len;
+
+        xSemaphoreTake(c->tx_mutex, portMAX_DELAY);
+        if (c->tx_count >= RTSP_TX_QUEUE_DEPTH) {
+            /* Client rtx_task is more than RTSP_TX_QUEUE_DEPTH frames behind:
+             * flush stale frames and resynchronise at the next IDR. Sending
+             * later P frames after dropping one would keep the decoder
+             * corrupt until the next natural IDR anyway. */
+            s_tx_queue_overflows++;
+            s_tx_drop_count += c->tx_count;
+            tx_queue_flush_locked(c);
+            c->tx_wait_idr = true;
+        }
+        bool accept = true;
+        if (c->tx_wait_idr) {
+            if (f->idr) {
+                c->tx_wait_idr = false;
+            } else {
+                accept = false;
+                s_tx_drop_count++;
+            }
+        }
+        if (accept) {
+            int tail = (c->tx_head + c->tx_count) % RTSP_TX_QUEUE_DEPTH;
+            c->tx_q[tail] = f;
+            c->tx_count++;
+            __atomic_add_fetch(&f->refcnt, 1, __ATOMIC_RELAXED);
+            xSemaphoreGive(c->tx_ready);
+        }
         xSemaphoreGive(c->tx_mutex);
-        xSemaphoreGive(c->tx_ready);
     }
     xSemaphoreGive(s_rtsp.clients_mutex);
+    /* Drop the producer reference; frees the frame if no client kept it. */
+    tx_frame_release(f);
 }
 
 void rtsp_server_set_fps(uint8_t fps) {
@@ -541,13 +683,21 @@ static void __attribute__((noinline)) handle_play(rtsp_client_t* c, int fd, int 
 
     rtp_session_start(&c->rtp);
     c->state = RTSP_STATE_PLAYING;
+    /* A new PLAY starts from a clean queue; the forced IDR below gives the
+     * client a decodable start point. */
+    if (c->tx_mutex) {
+        xSemaphoreTake(c->tx_mutex, portMAX_DELAY);
+        tx_queue_flush_locked(c);
+        c->tx_wait_idr = false;
+        xSemaphoreGive(c->tx_mutex);
+    }
     bool changed = update_playing_count_locked();
     uint32_t sid = c->session_id;
     int playing = s_playing_clients;
     xSemaphoreGive(s_rtsp.clients_mutex);
 
     /* Start this client's dedicated RTP TX task. From now on, broadcast()
-     * copies frames into c->tx_buf and signals c->tx_ready; sendto() runs
+     * enqueues frames into c->tx_q and signals c->tx_ready; sendto() runs
      * on this task only, so a slow client cannot stall encode_task. */
     rtx_start(c);
 
@@ -600,6 +750,11 @@ static void __attribute__((noinline)) handle_teardown(rtsp_client_t* c, int fd, 
      * re-SETUP+PLAY (broadcast's in_use check must still pass). rtx_task
      * itself is fully torn down only in rtsp_client_task's disconnect
      * cleanup. */
+    if (c->tx_mutex) {
+        xSemaphoreTake(c->tx_mutex, portMAX_DELAY);
+        tx_queue_flush_locked(c);
+        xSemaphoreGive(c->tx_mutex);
+    }
     if (c->tx_ready) {
         xSemaphoreGive(c->tx_ready);
     }
@@ -880,8 +1035,8 @@ static void rtsp_client_task(void* arg) {
     if (c->tx_ready) {
         xSemaphoreGive(c->tx_ready);
     }
-    /* Wait for rtx_task to actually exit before freeing tx_buf/tx_stack —
-     * otherwise it could be mid-sendto() on a dangling buffer. */
+    /* Wait for rtx_task to actually exit before freeing tx_stack —
+     * otherwise it could be mid-sendto() on a dangling stack. */
     for (int i = 0; i < 60 && c->tx_task; i++) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -892,7 +1047,7 @@ static void rtsp_client_task(void* arg) {
     /* NOTE: do NOT free c->stack here — it is this task's own running stack
      * (xTaskCreateStatic gave us c->stack). Freeing it while we are still
      * executing on it corrupts the frame (return address, locals) and shows
-     * up as a bogus "stack overflow". All slot resources (c->stack, tx_buf,
+     * up as a bogus "stack overflow". All slot resources (c->stack,
      * tx_stack, semaphores) are reclaimed lazily when this slot is reused
      * in rtsp_server_accept_loop() — by then this task and its rtx_task have
      * both exited. */
@@ -989,9 +1144,9 @@ static void rtsp_server_task(void* arg) {
                  * task and its rtx_task have both exited (in_use=false was
                  * set, and accept's 2s timeout gives ample time). */
                 heap_caps_free(c->stack);
-                heap_caps_free(c->tx_buf);
                 heap_caps_free(c->tx_stack);
                 if (c->tx_mutex) {
+                    tx_queue_flush_locked(c);
                     vSemaphoreDelete(c->tx_mutex);
                 }
                 if (c->tx_ready) {

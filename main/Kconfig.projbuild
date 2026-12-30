@@ -714,7 +714,7 @@ config RESPEAKER_I2S_CLOCK_PROBE_ONLY
 choice XIAOZHI_NETWORK_TYPE
     prompt "Network Type"
     depends on BOARD_TYPE_WAVESHARE_ESP32_P4_NANO
-    default XIAOZHI_NETWORK_WIFI
+    default XIAOZHI_NETWORK_ETHERNET
     help
         Select the network connection used by this board.
 
@@ -774,6 +774,40 @@ menu "Ethernet Configuration"
         help
             GPIO used to reset the Ethernet PHY. Set to -1 if not connected.
 
+    choice XIAOZHI_ETH_IP_MODE
+        prompt "Ethernet IP address mode"
+        default XIAOZHI_ETH_IP_DHCP
+        help
+            Select whether the Ethernet interface uses DHCP or a static IPv4
+            address.
+
+        config XIAOZHI_ETH_IP_DHCP
+            bool "DHCP"
+        config XIAOZHI_ETH_IP_STATIC
+            bool "Static IP"
+    endchoice
+
+    config XIAOZHI_ETH_STATIC_IP
+        string "Static IP address"
+        default "192.168.0.200"
+        depends on XIAOZHI_ETH_IP_STATIC
+        help
+            Static IPv4 address for the Ethernet interface (dotted decimal).
+
+    config XIAOZHI_ETH_STATIC_NETMASK
+        string "Static netmask"
+        default "255.255.255.0"
+        depends on XIAOZHI_ETH_IP_STATIC
+        help
+            Static IPv4 subnet mask for the Ethernet interface.
+
+    config XIAOZHI_ETH_STATIC_GATEWAY
+        string "Static gateway"
+        default "192.168.0.1"
+        depends on XIAOZHI_ETH_IP_STATIC
+        help
+            Static IPv4 default gateway for the Ethernet interface.
+
 endmenu
 
 menu "Default WiFi (Waveshare ESP32-P4-NANO)"
@@ -781,7 +815,7 @@ menu "Default WiFi (Waveshare ESP32-P4-NANO)"
 
     config XIAOZHI_DEFAULT_WIFI_SSID
         string "Default WiFi SSID"
-        default "360WiFi20260701-2.4G"
+        default "360WiFi20260701-5G"
         help
             SSID injected into NVS on first boot when no WiFi credentials are saved.
             Leave empty to disable the preset WiFi and use hotspot/BluFi provisioning.
@@ -1293,7 +1327,7 @@ menu "RTSP Video Streaming"
         bool "Enable H.264 over RTSP video"
         default n
         help
-            Enable OV5647 RAW10 1280x960 capture, hardware H.264 encoding and
+            Enable MIPI CSI RAW capture, hardware H.264 encoding and
             RTSP 1.0 server on TCP 554 with /ch0/stream0 (main) and,
             when enabled, /ch0/stream1 (sub) URLs.
 
@@ -1306,17 +1340,17 @@ menu "RTSP Video Streaming"
 
     config RTSP_CAMERA_WIDTH
         int "Main stream capture width"
-        default 1280
+        default 1920
         range 80 1920
 
     config RTSP_CAMERA_HEIGHT
         int "Main stream capture height"
-        default 960
+        default 1080
         range 80 1920
 
     config RTSP_H264_BITRATE
         int "Main stream H.264 target bitrate (bps)"
-        default 4000000
+        default 8000000
         range 500000 20000000
 
     config RTSP_H264_I_PERIOD
@@ -1324,10 +1358,9 @@ menu "RTSP Video Streaming"
         default 30
         range 1 120
         help
-            Frames between IDR frames. 30 = one IDR per second at 30fps
-            (GOP aligned to the frame rate). The encoder forces an IDR on
-            every new RTSP PLAY, so this value only governs the steady-state
-            keyframe cadence for clients already watching.
+            Frames between IDR frames. 30 = one IDR per second at 30fps.
+            The encoder forces an IDR on every new RTSP PLAY, so this value
+            only governs the steady-state keyframe cadence.
 
     config RTSP_H264_MIN_QP
         int "Main stream minimum QP"
@@ -1341,7 +1374,7 @@ menu "RTSP Video Streaming"
 
     config RTSP_SUB_STREAM_ENABLE
         bool "Enable sub stream (/ch0/stream1)"
-        default y
+        default n
         help
             Disable to run main stream only: uses the single hardware H.264
             encoder and skips PPA downscaling, sub frame buffers and the PPA
@@ -1350,13 +1383,13 @@ menu "RTSP Video Streaming"
     if RTSP_SUB_STREAM_ENABLE
 
     config RTSP_SUB_STREAM_WIDTH
-        int "Sub stream width (PPA SRM 0.5x scale)"
+        int "Sub stream width"
         default 640
         range 80 1920
 
     config RTSP_SUB_STREAM_HEIGHT
-        int "Sub stream height (PPA SRM 0.5x scale)"
-        default 480
+        int "Sub stream height"
+        default 360
         range 80 1920
 
     config RTSP_SUB_STREAM_BITRATE
@@ -1379,6 +1412,128 @@ menu "RTSP Video Streaming"
     config RTSP_ENABLE_PARAM_CONTROL
         bool "Allow runtime encoder parameter control via RTSP SET_PARAMETER"
         default y
+
+    menu "RTSP Extensions (WiFi / BLE provisioning / SD / OTA / HTTP control)"
+
+    config RTSP_WIFI_SSID
+        string "Standalone WiFi SSID (wifi_init/wifi_prov modules)"
+        default ""
+        help
+            SSID used by the standalone wifi_init/wifi_prov modules. The board's
+            own xiaozhi WiFi configuration is separate.
+
+    config RTSP_WIFI_PASSWORD
+        string "Standalone WiFi password (wifi_init/wifi_prov modules)"
+        default ""
+
+    config BLE_PROVISION_ENABLE
+        bool "BLE WiFi provisioning (via ESP32-C5 BT controller)"
+        default y
+        help
+            Use NimBLE on ESP32-P4 with the BT controller on ESP32-C5 for
+            BLE WiFi provisioning (network_provisioning). The BT controller is
+            enabled only while provisioning is active and disabled afterwards.
+            Re-provisioning can be triggered via HTTP GET/POST /provision.
+            Requires CONFIG_BT_ENABLED + NimBLE + ESP_HOSTED_ENABLE_BT_NIMBLE.
+
+    config BLE_PROV_POP
+        string "BLE provisioning Proof of Possession"
+        default ""
+        help
+            PoP for network_provisioning security 1. Leave empty for no PoP.
+
+    config BLE_PROV_TIMEOUT_SEC
+        int "BLE provisioning timeout (seconds)"
+        default 180
+        range 30 600
+        help
+            Auto-stop BLE provisioning after this time so the BT controller
+            is turned off even if no client completes provisioning.
+
+    config SD_CARD_ENABLE
+        bool "Enable microSD card support"
+        default y
+        help
+            Mount the onboard microSD card FAT partition at
+            CONFIG_SD_CARD_MOUNT_POINT. SDMMC slot 0 uses CLK=43, CMD=44,
+            D0..D3=39..42, GPIO45 (SD_VDD_EN) for card power and on-chip LDO4
+            for IO voltage. SDIO slot 1 (GPIO14-19) stays reserved for the
+            ESP32-C5 WiFi companion.
+
+    choice SD_CARD_BUS_WIDTH
+        prompt "SDMMC bus width"
+        default SD_CARD_BUS_WIDTH_4
+        help
+            Board-native 4-bit SDMMC uses GPIO39-42 (D0-D3). If the camera XCLK
+            is wired to GPIO40 (SD_D1), switch to 1-bit or move the XCLK pin.
+
+        config SD_CARD_BUS_WIDTH_1
+            bool "1-bit (XCLK-safe, uses GPIO39 only)"
+        config SD_CARD_BUS_WIDTH_4
+            bool "4-bit (default)"
+    endchoice
+
+    config SD_CARD_MOUNT_POINT
+        string "Mount point"
+        default "/sdcard"
+
+    config SD_CARD_FORMAT_IF_MOUNT_FAILED
+        bool "Format SD card if mount fails"
+        default n
+        help
+            WARNING: formats an unreadable card as FAT, destroying existing data.
+
+    config SD_CARD_HOTPLUG_CHECK_MS
+        int "Card mount retry interval (ms)"
+        default 1000
+        range 100 10000
+        help
+            Initial interval for power-cycling GPIO45 and retrying the SD mount
+            when no card is mounted (the board has no card-detect pin). The
+            interval doubles on each failure up to 10 s.
+
+    config OTA_ENABLE
+        bool "Enable extension OTA manager (esp_https_ota)"
+        default y
+        help
+            Extension OTA manager with HTTP /ota trigger endpoint and optional
+            periodic check. Independent of xiaozhi's built-in OTA client.
+
+    config FW_OTA_URL
+        string "Default firmware URL for extension OTA manager"
+        default ""
+        help
+            Firmware image URL (https://... or http://...). Leave empty to
+            disable periodic checks; OTA can still be triggered via HTTP /ota.
+
+    config OTA_CHECK_INTERVAL_MIN
+        int "Extension OTA periodic check interval (minutes)"
+        default 60
+        range 0 10080
+        help
+            0 disables the periodic check task.
+
+    config FW_OTA_CERT_PEM
+        string "PEM root certificate for HTTPS OTA (optional)"
+        default ""
+        help
+            Leave empty for HTTP OTA or when a custom certificate is passed to
+            ota_manager_trigger(). A full PEM string may be used here for HTTPS.
+
+    config HTTP_CONTROL_ENABLE
+        bool "Enable HTTP control server (status / provision / OTA / SD)"
+        default y
+        help
+            Unauthenticated HTTP server for status, BLE provisioning trigger,
+            OTA triggering and SD card file read/write. Add authentication
+            before production use.
+
+    config HTTP_CONTROL_PORT
+        int "HTTP control server port"
+        default 80
+        range 1 65535
+
+    endmenu
 
     endif
 endmenu

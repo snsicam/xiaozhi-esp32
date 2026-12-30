@@ -1169,6 +1169,12 @@ if(CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO)
     file(GLOB VIDEO_RTSP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/video_rtsp/*.c")
     list(APPEND SOURCES ${VIDEO_RTSP_SOURCES})
     list(APPEND INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/video_rtsp")
+    # Skip the redundant per-frame C2M cache writeback of the DMA-written input
+    # frame inside esp_h264_enc_process(); see video_rtsp/h264_cache_wrap.c.
+    idf_build_set_property(LINK_OPTIONS "-Wl,--wrap=esp_h264_cache_check_and_writeback" APPEND)
+    idf_build_set_property(LINK_OPTIONS "-Wl,--wrap=esp_h264_cache_check_and_writeback_invalidate" APPEND)
+    idf_build_set_property(LINK_OPTIONS "-Wl,--wrap=esp_h264_cache_check_and_invalidate" APPEND)
+    idf_build_set_property(LINK_OPTIONS "-Wl,--undefined=__wrap_esp_h264_cache_check_and_writeback" APPEND)
 endif()
 
 if(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_C5_TOUCH_LCD_3_5)
@@ -1181,6 +1187,23 @@ if(CONFIG_IDF_TARGET_ESP32S3)
 endif()
 
 set(MAIN_PRIV_REQUIRES_EXTRA "")
+# Note: component requirements are collected during the early-expansion CMake
+# pass before sdkconfig exists, so CONFIG_* symbols are unavailable here.
+# Gate on IDF_TARGET (a build property visible in both passes) instead.
+if(IDF_TARGET STREQUAL "esp32p4")
+    list(APPEND MAIN_PRIV_REQUIRES_EXTRA
+        esp_timer
+        esp_wifi
+        esp_event
+        protocomm
+        nvs_flash
+        esp_http_client
+        esp_https_ota
+        sdmmc
+        esp_driver_sdmmc
+        espressif__network_provisioning
+    )
+endif()
 if(CONFIG_XIAOZHI_NETWORK_ETHERNET AND CONFIG_XIAOZHI_ETH_PHY_IP101)
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA espressif__ip101)
 endif()

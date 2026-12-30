@@ -70,7 +70,8 @@ void rtp_session_stop(rtp_session_t *session);
  * @param session   Active RTP session
  * @param frame     H.264 Annex-B frame (with 00 00 00 01 start codes)
  * @param len       Frame length in bytes
- * @return ESP_OK on success, ESP_ERR_INVALID_STATE if not active
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE if not active,
+ *         ESP_FAIL if a datagram could not be sent (frame incomplete)
  */
 esp_err_t rtp_send_h264_frame(rtp_session_t *session,
                                const uint8_t *frame, size_t len);

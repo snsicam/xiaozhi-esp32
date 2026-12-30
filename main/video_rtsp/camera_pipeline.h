@@ -14,11 +14,13 @@
 extern "C" {
 #endif
 
-/* Three V4L2 buffers: the encoder holds one while pacing/encoding (~38ms at
- * 1080p), the ISP fills another, and capture can still dequeue a ready frame
- * without stalling on the next sensor frame. With only 2, DQBUF waits for the
- * encoder to release its buffer and quantises the capture cadence. */
-#define CAM_BUFFER_COUNT    3
+/* Four V4L2 buffers: the encoder holds one (~35ms at 1080p), the single-slot
+ * mailbox holds the newest captured frame, and two remain in the V4L2 queue
+ * so the sensor always has a buffer to write into. With only 3 the V4L2 queue
+ * occasionally runs empty and capture stalls behind the encoder (~1ms/frame
+ * lost at 28fps). With 2, DQBUF waits for the encoder to release its buffer
+ * plus the next sensor frame, quantising capture to ~66.7ms (15fps). */
+#define CAM_BUFFER_COUNT    4
 #define ISP_NUM_PROFILES    6
 
 /* Native sensor capture resolution (RAW10 1920x1080 30fps).
@@ -36,11 +38,12 @@ typedef struct {
 } camera_ctx_t;
 
 /**
- * @brief Attach the OV5647 SCCB device to the board's existing I2C bus.
+ * @brief Prepare sensor-specific control on the board's existing I2C bus.
  *
  * esp_video_init() and MIPI PHY/XCLK setup are already performed by the
- * board's EspVideo constructor; this function only enables raw SCCB register
- * writes (AWB / AGC ceiling) from the RTSP pipeline.
+ * board's EspVideo constructor; for OV5647 this attaches the SCCB device
+ * to allow raw AWB / AGC ceiling register writes from the RTSP pipeline.
+ * For sensors controlled by the driver and IPA (e.g. SC2336), this is a no-op.
  */
 esp_err_t camera_pipeline_init(i2c_master_bus_handle_t i2c_bus);
 
@@ -60,7 +63,12 @@ esp_err_t camera_open(camera_ctx_t *ctx);
 esp_err_t camera_start(camera_ctx_t *ctx, uint32_t width, uint32_t height, uint32_t pixfmt);
 
 /**
- * @brief Stop streaming and release buffers
+ * @brief Stop streaming while keeping buffers mapped
+ */
+esp_err_t camera_streamoff(camera_ctx_t *ctx);
+
+/**
+ * @brief Stop streaming (if needed) and release buffers
  */
 esp_err_t camera_stop(camera_ctx_t *ctx);
 

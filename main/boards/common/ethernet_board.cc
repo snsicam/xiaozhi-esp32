@@ -12,6 +12,7 @@
 #include <esp_netif.h>
 #include <esp_network.h>
 #include <cJSON.h>
+#include <cstdio>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <material_symbols.h>
@@ -24,6 +25,18 @@
 #endif
 
 static const char* TAG = "EthernetBoard";
+
+static bool ParseIp4(const char* str, esp_ip4_addr_t* addr) {
+    unsigned int a, b, c, d;
+    if (sscanf(str, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) {
+        return false;
+    }
+    if (a > 255 || b > 255 || c > 255 || d > 255) {
+        return false;
+    }
+    addr->addr = (d << 24) | (c << 16) | (b << 8) | a;
+    return true;
+}
 
 static esp_eth_phy_t* CreatePhy(const eth_phy_config_t& phy_config) {
 #if CONFIG_XIAOZHI_ETH_PHY_IP101
@@ -98,6 +111,35 @@ void EthernetBoard::NetworkTask() {
         OnNetworkEvent(NetworkEvent::Disconnected);
         return;
     }
+
+#if CONFIG_XIAOZHI_ETH_IP_STATIC
+    /* Static IP: stop the DHCP client and apply the configured address before
+     * starting Ethernet so DHCP cannot overwrite it. */
+    ret = esp_netif_dhcpc_stop(eth_netif_);
+    if (ret != ESP_OK && ret != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+        ESP_LOGE(TAG, "Failed to stop DHCP client: %s", esp_err_to_name(ret));
+        OnNetworkEvent(NetworkEvent::Disconnected);
+        return;
+    }
+    esp_netif_ip_info_t ip_info = {};
+    if (!ParseIp4(CONFIG_XIAOZHI_ETH_STATIC_IP, &ip_info.ip) ||
+        !ParseIp4(CONFIG_XIAOZHI_ETH_STATIC_NETMASK, &ip_info.netmask) ||
+        !ParseIp4(CONFIG_XIAOZHI_ETH_STATIC_GATEWAY, &ip_info.gw)) {
+        ESP_LOGE(TAG, "Invalid static IP config: ip=%s mask=%s gw=%s",
+                 CONFIG_XIAOZHI_ETH_STATIC_IP, CONFIG_XIAOZHI_ETH_STATIC_NETMASK,
+                 CONFIG_XIAOZHI_ETH_STATIC_GATEWAY);
+        OnNetworkEvent(NetworkEvent::Disconnected);
+        return;
+    }
+    ret = esp_netif_set_ip_info(eth_netif_, &ip_info);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to set static IP: %s", esp_err_to_name(ret));
+        OnNetworkEvent(NetworkEvent::Disconnected);
+        return;
+    }
+    ESP_LOGI(TAG, "Static IP: " IPSTR " mask " IPSTR " gw " IPSTR,
+             IP2STR(&ip_info.ip), IP2STR(&ip_info.netmask), IP2STR(&ip_info.gw));
+#endif
 
     eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
     eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();

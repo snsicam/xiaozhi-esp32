@@ -9,15 +9,18 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include "esp_log.h"
 #include "esp_check.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "linux/videodev2.h"
 #include "esp_video_isp_ioctl.h"
+#include "esp_video_ioctl.h"
 #include "esp_video_device.h"
 #include "driver/i2c_master.h"
 
+#if CONFIG_CAMERA_OV5647
 #define OV5647_SCCB_ADDR          0x36
 #define OV5647_REG_ISP_CTRL01     0x5001
 #define OV5647_REG_ISP_CTRL02     0x5002
@@ -28,11 +31,13 @@
  * crank gain in indoor light and produces heavy noise. Lower this value for
  * less noise (darker max brightness). */
 #define OV5647_AGC_CEILING        0x00c0
+#endif
 #include "camera_pipeline.h"
 
 static const char *TAG = "cam_pipe";
 
 static int s_isp_fd = -1;  /* Cached ISP device fd for persistent control settings */
+#if CONFIG_CAMERA_OV5647
 static i2c_master_dev_handle_t s_sensor_dev;
 
 static esp_err_t ov5647_write_reg(uint16_t reg, uint8_t val)
@@ -40,9 +45,11 @@ static esp_err_t ov5647_write_reg(uint16_t reg, uint8_t val)
     uint8_t buf[3] = { (uint8_t)(reg >> 8), (uint8_t)(reg & 0xFF), val };
     return i2c_master_transmit(s_sensor_dev, buf, sizeof(buf), 100);
 }
+#endif
 
 esp_err_t camera_pipeline_init(i2c_master_bus_handle_t i2c_bus)
 {
+#if CONFIG_CAMERA_OV5647
     if (s_sensor_dev != NULL) {
         return ESP_OK;
     }
@@ -53,6 +60,12 @@ esp_err_t camera_pipeline_init(i2c_master_bus_handle_t i2c_bus)
         .scl_speed_hz = 100000,
     };
     return i2c_master_bus_add_device(i2c_bus, &sensor_dev_cfg, &s_sensor_dev);
+#else
+    /* Sensor AWB/AGC is handled by the sensor driver and IPA; no direct
+     * SCCB register overrides are needed (e.g. SC2336 at 0x30). */
+    (void)i2c_bus;
+    return ESP_OK;
+#endif
 }
 
 esp_err_t camera_open(camera_ctx_t *ctx)
@@ -324,8 +337,8 @@ void camera_apply_isp_profile(int profile_idx)
     }
 
     /*
-     * BLC (Black Level Correction) is handled by IPA (see main/ov5647_ipa.json,
-     * "acc.blc") and applied by the ISP pipeline controller.
+     * BLC (Black Level Correction) is handled by the sensor IPA JSON
+     * ("acc.blc") and applied by the ISP pipeline controller.
      */
 }
 
@@ -379,6 +392,14 @@ esp_err_t camera_start(camera_ctx_t *ctx, uint32_t width, uint32_t height, uint3
                             ESP_FAIL, TAG, "QBUF %d failed", i);
     }
 
+    /* Bound VIDIOC_DQBUF: esp_video's default is portMAX_DELAY and STREAMOFF
+     * does not wake a blocked dequeue, so a capture task could block forever
+     * and pipeline_stop() would hang holding the pipeline mutex. */
+    struct timeval dq_tv = { .tv_sec = 0, .tv_usec = 100 * 1000 };
+    if (ioctl(ctx->cap_fd, VIDIOC_S_DQBUF_TIMEOUT, &dq_tv) != 0) {
+        ESP_LOGW(TAG, "Failed to set DQBUF timeout");
+    }
+
     /* Start streaming */
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     ESP_RETURN_ON_FALSE(ioctl(ctx->cap_fd, VIDIOC_STREAMON, &type) == 0,
@@ -386,6 +407,7 @@ esp_err_t camera_start(camera_ctx_t *ctx, uint32_t width, uint32_t height, uint3
 
     ESP_LOGI(TAG, "Camera streaming started (%lu buffers)", (unsigned long)CAM_BUFFER_COUNT);
 
+#if CONFIG_CAMERA_OV5647
     /*
      * Keep the OV5647 internal AWB enabled (0x5001 bit0 = awb_en,
      * 0x5002 bit0 = awb_gain_en, both reset to 1). The ISP WBG/AWB path
@@ -414,6 +436,7 @@ esp_err_t camera_start(camera_ctx_t *ctx, uint32_t width, uint32_t height, uint3
     } else {
         ESP_LOGW(TAG, "OV5647 AGC ceiling write failed: %s", esp_err_to_name(ret));
     }
+#endif
 
     /*
      * ISP color pipeline (AWB, AGC, ACC/CCM, AEN gamma/sharpen, ADN BF, BLC)
@@ -425,10 +448,23 @@ esp_err_t camera_start(camera_ctx_t *ctx, uint32_t width, uint32_t height, uint3
     return ESP_OK;
 }
 
+esp_err_t camera_streamoff(camera_ctx_t *ctx)
+{
+    if (!ctx || ctx->cap_fd < 0) {
+        return ESP_FAIL;
+    }
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    return ioctl(ctx->cap_fd, VIDIOC_STREAMOFF, &type) == 0 ? ESP_OK : ESP_FAIL;
+}
+
 esp_err_t camera_stop(camera_ctx_t *ctx)
 {
-    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    ioctl(ctx->cap_fd, VIDIOC_STREAMOFF, &type);
+    if (!ctx) {
+        return ESP_FAIL;
+    }
+    if (ctx->cap_fd >= 0) {
+        (void)camera_streamoff(ctx);
+    }
 
     for (int i = 0; i < CAM_BUFFER_COUNT; i++) {
         if (ctx->cap_buffer[i] && ctx->cap_buffer[i] != MAP_FAILED) {
@@ -456,8 +492,10 @@ esp_err_t camera_dequeue(camera_ctx_t *ctx, uint32_t *buf_index, uint32_t *bytes
         .memory = V4L2_MEMORY_MMAP,
     };
 
-    ESP_RETURN_ON_FALSE(ioctl(ctx->cap_fd, VIDIOC_DQBUF, &buf) == 0,
-                        ESP_FAIL, TAG, "DQBUF failed");
+    /* Timeout is expected while stopping; do not log it as an error. */
+    if (ioctl(ctx->cap_fd, VIDIOC_DQBUF, &buf) != 0) {
+        return ESP_FAIL;
+    }
 
     *buf_index = buf.index;
     *bytesused = buf.bytesused;

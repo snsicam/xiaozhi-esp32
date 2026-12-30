@@ -32,10 +32,14 @@ uint32_t rtp_send_fail_count(void) { return s_send_fail_count; }
 #define RTP_MTU 1400
 #define RTP_HEADER_SIZE 12
 
-/* On sendto() failure (e.g. ENOBUFS from WiFi TX ring pressure during a frame
- * burst), retry briefly. Keep the total budget small (~5ms) so a persistently
- * full TX queue does not stall encode_task for 20ms and inflate latency. */
-#define RTP_SEND_RETRIES 5
+/* On sendto() failure (e.g. ENOBUFS from WiFi/ETH TX ring pressure during
+ * a frame burst), retry with short backoff. Mirrors the esp32p4-uvc-video
+ * project (20 retries x 1ms): a fine-grained retry loop keeps the rtx task
+ * from stalling on any single datagram, which is critical for end-to-end
+ * latency at 30fps — the frame period is 33ms, so any blocking here pushes
+ * the whole frame past its deadline. Total budget ~20ms, well under one
+ * frame period. */
+#define RTP_SEND_RETRIES 20
 #define RTP_SEND_RETRY_DELAY_MS 1
 
 /* 90kHz clock ticks per frame at 30fps */
@@ -163,7 +167,6 @@ static esp_err_t send_fua_nal(rtp_session_t* s, const uint8_t* nal, size_t nal_l
     size_t remaining = nal_len - 1;
     size_t max_frag = RTP_MTU - 2; /* 2 bytes for FU indicator + FU header */
     bool first = true;
-    uint32_t sent = 0;
 
     while (remaining > 0) {
         size_t frag_len = (remaining > max_frag) ? max_frag : remaining;
@@ -194,14 +197,6 @@ static esp_err_t send_fua_nal(rtp_session_t* s, const uint8_t* nal, size_t nal_l
         payload += frag_len;
         remaining -= frag_len;
         first = false;
-
-        /* Spread a 50KB+ frame burst over ~10ms so the ESP32-C5 SDIO/WiFi TX
-         * ring can drain between datagrams. Without this, 8Mbps frames hit
-         * ENOBUFS immediately even though the 50ms frame budget has ~14ms
-         * of idle time after encoding. */
-        if ((++sent % 4) == 0 && remaining > 0) {
-            vTaskDelay(1);
-        }
     }
 
     return ESP_OK;
@@ -235,14 +230,10 @@ esp_err_t rtp_session_init(rtp_session_t* session, uint32_t local_ip) {
         return ESP_FAIL;
     }
 
-    /* Keep the send buffer small (64KB) — matching the esp32p4-uvc-video
-     * project. A larger buffer (256KB) lets the kernel queue a whole frame
-     * burst before back-pressuring us; those queued packets are not sent
-     * yet, they sit in the UDP TX queue, which directly adds to end-to-end
-     * latency. With a small buffer + the 5x1ms retry loop and paced FU-A
-     * fragmentation above, the stack returns ENOBUFS quickly when the TX
-     * ring is full, and we either retry briefly or drop the datagram —
-     * keeping the pipeline realtime instead of letting frames pile up. */
+    /* Keep the send buffer small (64KB) so queued datagrams do not add
+     * end-to-end latency; the whole frame is handed to lwIP in one burst and
+     * the rtx task has the rest of the frame period to idle while the C5
+     * drains its TX queue. */
     int sndbuf = 65536;  /* 64KB */
     setsockopt(session->sock_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 
@@ -317,13 +308,18 @@ esp_err_t rtp_send_h264_frame(rtp_session_t* session, const uint8_t* frame, size
         remaining -= consumed;
     }
 
-    /* Send each NAL */
+    /* Send each NAL. Abort the frame on the first failed datagram: a partial
+     * NAL/frame cannot be decoded and sending the rest only wastes airtime. */
     for (int i = 0; i < nal_count; i++) {
         bool last = (i == nal_count - 1);
+        esp_err_t err;
         if (nals[i].len <= RTP_MTU) {
-            send_single_nal(session, nals[i].ptr, nals[i].len, last);
+            err = send_single_nal(session, nals[i].ptr, nals[i].len, last);
         } else {
-            send_fua_nal(session, nals[i].ptr, nals[i].len, last);
+            err = send_fua_nal(session, nals[i].ptr, nals[i].len, last);
+        }
+        if (err != ESP_OK) {
+            return ESP_FAIL;
         }
     }
 

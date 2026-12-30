@@ -29,6 +29,7 @@
 #include <esp_log.h>
 #include <driver/i2c_master.h>
 #include <esp_lvgl_port.h>
+#include <material_symbols.h>
 #include "esp_lcd_touch_gt911.h"
 
 #if CONFIG_SLAVE_SOC_WIFI_SUPPORT_5G && !CONFIG_XIAOZHI_NETWORK_ETHERNET
@@ -40,6 +41,12 @@
 #include "video_rtsp.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "esp_wifi.h"
+#include "http_control.h"
+#include "ota_manager.h"
+#include "sd_manager.h"
+#include "wifi_init.h"
+#include "wifi_prov.h"
 
 // Serializes vision-question-answering Capture() with RTSP camera ownership.
 class ArbitratedCamera : public Camera {
@@ -79,11 +86,77 @@ private:
     EspVideo* inner_;
 };
 
+/* Post-network extension init: microSD (shares SDMMC with ESP-Hosted) and the
+ * HTTP control server. Run once after the first got-ip event. */
+static void RtspExtStartTask(void* /*arg*/) {
+#if CONFIG_SD_CARD_ENABLE
+    {
+        esp_err_t err = sd_manager_init();
+        if (err != ESP_OK) {
+            ESP_LOGW("WaveshareEsp32p4nano", "sd_manager_init: %s", esp_err_to_name(err));
+        }
+    }
+#endif
+#if CONFIG_HTTP_CONTROL_ENABLE
+    {
+        esp_err_t err = http_control_start();
+        if (err != ESP_OK) {
+            ESP_LOGW("WaveshareEsp32p4nano", "http_control_start: %s", esp_err_to_name(err));
+        }
+    }
+#endif
+    vTaskDelete(nullptr);
+}
+
+#if CONFIG_XIAOZHI_NETWORK_ETHERNET
+/* xiaozhi's EthernetBoard never initializes the C5 WiFi driver, so the synced
+ * standalone WiFi/BLE provisioning stack brings it up as a secondary link
+ * (RTSP/HTTP listen on INADDR_ANY). WifiBoard variants keep xiaozhi's own
+ * WifiManager instead. */
+static void RtspStandaloneWifiInit() {
+    esp_err_t err = wifi_init_base();
+    if (err != ESP_OK) {
+        ESP_LOGW("WaveshareEsp32p4nano", "wifi_init_base: %s", esp_err_to_name(err));
+        return;
+    }
+    char ssid[33] = { 0 };
+    char password[65] = { 0 };
+    if (wifi_prov_load_credentials(ssid, sizeof(ssid), password, sizeof(password))) {
+        ESP_LOGI("WaveshareEsp32p4nano", "Using WiFi credentials from NVS: '%s'", ssid);
+        (void)wifi_apply_config(ssid, password);
+        return;
+    }
+    if (CONFIG_RTSP_WIFI_SSID[0] != '\0') {
+        ESP_LOGI("WaveshareEsp32p4nano", "Using compiled-in RTSP WiFi SSID: '%s'",
+                 CONFIG_RTSP_WIFI_SSID);
+        (void)wifi_apply_config(CONFIG_RTSP_WIFI_SSID, CONFIG_RTSP_WIFI_PASSWORD);
+        return;
+    }
+#if CONFIG_BLE_PROVISION_ENABLE
+    if (wifi_prov_should_start()) {
+        ESP_LOGI("WaveshareEsp32p4nano", "No WiFi credentials; starting BLE provisioning");
+        err = wifi_prov_start();
+        if (err != ESP_OK) {
+            ESP_LOGE("WaveshareEsp32p4nano", "BLE provisioning start failed: %s",
+                     esp_err_to_name(err));
+        }
+    }
+#endif
+}
+#endif  // CONFIG_XIAOZHI_NETWORK_ETHERNET
+
 /* Starts the RTSP TCP listener. Triggered by got-ip event; safe because
  * esp_netif_init() + esp_event_loop_create_default() run inside
  * WifiManager::Initialize() before any got-ip event fires. */
 static void OnRtspGotIp(void* /*arg*/, esp_event_base_t /*base*/,
                         int32_t /*event_id*/, void* /*event_data*/) {
+    static bool s_ext_started = false;
+    if (!s_ext_started) {
+        s_ext_started = true;
+        /* SD mount/FAT and HTTP server need lwIP up; run them off the event
+         * loop task so a blocking SD retry does not stall IP events. */
+        xTaskCreate(RtspExtStartTask, "rtsp_ext", 6144, nullptr, 5, nullptr);
+    }
     esp_err_t err = video_rtsp_on_network_ready();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW("WaveshareEsp32p4nano", "video_rtsp_on_network_ready: %s",
@@ -114,11 +187,13 @@ static void RtspEventRegisterTask(void* /*arg*/) {
 
 #define TAG "WaveshareEsp32p4nano"
 
+#if !CONFIG_XIAOZHI_NETWORK_ETHERNET
 // 预置默认 WiFi（仅当 NVS 中无任何已保存 SSID 时写入一次，避免覆盖配网结果）。
 // 可通过 menuconfig -> Default WiFi (Waveshare ESP32-P4-NANO) 修改；
 // SSID 留空则关闭预置 WiFi，改用配网方式。
 #define DEFAULT_WIFI_SSID     CONFIG_XIAOZHI_DEFAULT_WIFI_SSID
 #define DEFAULT_WIFI_PASSWORD CONFIG_XIAOZHI_DEFAULT_WIFI_PASSWORD
+#endif
 
 #if CONFIG_SLAVE_SOC_WIFI_SUPPORT_5G && !CONFIG_XIAOZHI_NETWORK_ETHERNET
 // ESP32-C5 从机在 STA 启动时需要显式下发一次 band mode，否则 5G AP 扫描失败（reason 201）。
@@ -184,6 +259,40 @@ private:
     ArbitratedCamera* arbitrated_camera_ = nullptr;
 #endif
     CustomBacklight *backlight_ = nullptr;
+#if CONFIG_XIAOZHI_NETWORK_ETHERNET && CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+    NetworkEventCallback app_network_callback_;
+    bool wifi_connected_ = false;
+    bool reported_connected_ = false;
+
+    static void OnWifiGotIp(void* arg, esp_event_base_t /*base*/,
+                            int32_t /*event_id*/, void* /*data*/) {
+        auto* self = static_cast<WaveshareEsp32p4nano*>(arg);
+        self->wifi_connected_ = true;
+        self->ReportNetworkState(true, "WiFi");
+    }
+    static void OnWifiDisconnected(void* arg, esp_event_base_t /*base*/,
+                                   int32_t /*event_id*/, void* /*data*/) {
+        auto* self = static_cast<WaveshareEsp32p4nano*>(arg);
+        self->wifi_connected_ = false;
+        self->ReportNetworkState(false, "");
+    }
+    void ReportNetworkState(bool connected_event, const std::string& data) {
+        bool now = connected_ || wifi_connected_;
+        if (connected_event) {
+            if (now && !reported_connected_) {
+                reported_connected_ = true;
+                if (app_network_callback_) {
+                    app_network_callback_(NetworkEvent::Connected, data);
+                }
+            }
+        } else if (!now && reported_connected_) {
+            reported_connected_ = false;
+            if (app_network_callback_) {
+                app_network_callback_(NetworkEvent::Disconnected, "");
+            }
+        }
+    }
+#endif
 
     void InitializeCodecI2c() {
         // Initialize I2C peripheral
@@ -380,10 +489,57 @@ public:
         WifiBoard::StartNetwork();
     }
 #endif
+#if CONFIG_XIAOZHI_NETWORK_ETHERNET
+    void StartNetwork() override {
+        // Run Ethernet and C5 WiFi simultaneously: EthernetBoard brings up EMAC,
+        // the standalone WiFi stack connects to the configured SSID (or BLE
+        // provisioning) and feeds the same application network state.
+        EthernetBoard::StartNetwork();
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+        esp_event_loop_create_default();
+        esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                            &OnWifiGotIp, this, nullptr);
+        esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED,
+                                            &OnWifiDisconnected, this, nullptr);
+        RtspStandaloneWifiInit();
+#endif
+    }
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+    void SetNetworkEventCallback(NetworkEventCallback callback) override {
+        app_network_callback_ = std::move(callback);
+        EthernetBoard::SetNetworkEventCallback([this](NetworkEvent event,
+                                                      const std::string& data) {
+            if (event == NetworkEvent::Connected) {
+                ReportNetworkState(true, data);
+            } else if (event == NetworkEvent::Disconnected) {
+                ReportNetworkState(false, "");
+            } else if (!connected_ && !wifi_connected_ && app_network_callback_) {
+                app_network_callback_(event, data);
+            }
+        });
+    }
+    const char* GetNetworkStateIcon() override {
+        if (connected_) {
+            return MATERIAL_SYMBOLS_ANDROID_CELL_4_BAR;
+        }
+        if (wifi_connected_) {
+            return MATERIAL_SYMBOLS_WIFI;
+        }
+        return MATERIAL_SYMBOLS_ANDROID_CELL_4_BAR_OFF;
+    }
+#endif  // CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO
+#endif  // CONFIG_XIAOZHI_NETWORK_ETHERNET
 
     WaveshareEsp32p4nano() :
         boot_button_(BOOT_BUTTON_GPIO) {
         InitializeCodecI2c();
+#if CONFIG_XIAOZHI_ENABLE_RTSP_VIDEO && CONFIG_OTA_ENABLE
+        /* Confirm the booted app for rollback protection and start periodic
+         * OTA check (separate from xiaozhi's built-in OTA client). */
+        if (ota_manager_init() != ESP_OK) {
+            ESP_LOGW(TAG, "ota_manager_init failed");
+        }
+#endif
 // 硬件不接屏时关闭 LCD/触摸/背光初始化，避免 DSI read timeout 与 I2C 0x45 NACK 刷屏。
 // 接回屏幕时将下方宏改为 1 即可恢复。
 #ifndef CONFIG_WAVESHARE_P4_NANO_ENABLE_LCD
@@ -414,6 +570,7 @@ public:
 #endif
     }
 
+#if !CONFIG_XIAOZHI_NETWORK_ETHERNET
     // 预置默认 WiFi：仅当 NVS 中无任何已保存 SSID 时写入一次，
     // 这样首次启动即可自动连接，无需手动配网；用户后续配网的结果会保留并覆盖。
     void InitializeDefaultWifi() {
@@ -427,6 +584,7 @@ public:
         ESP_LOGI(TAG, "No saved SSID, injecting default WiFi: %s", DEFAULT_WIFI_SSID);
         ssid_manager.AddSsid(DEFAULT_WIFI_SSID, DEFAULT_WIFI_PASSWORD);
     }
+#endif
 
     virtual AudioCodec *GetAudioCodec() override {
         static Es8311AudioCodec audio_codec(codec_i2c_bus_, I2C_NUM_1, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
