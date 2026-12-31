@@ -642,38 +642,44 @@ esp_err_t video_rtsp_set_params(uint8_t stream, const video_rtsp_enc_params_t* i
         return ESP_ERR_INVALID_ARG;
     }
     xSemaphoreTake(s_params_mutex, portMAX_DELAY);
-    if (!s_pipeline_run) {
-        xSemaphoreGive(s_params_mutex);
-        return ESP_ERR_INVALID_STATE;
-    }
-
+    /* Idle presets are allowed when no client is PLAYING: updating s_params[]
+     * (and persisting to NVS) is enough because build_encoder_config() reads
+     * s_params[] when the pipeline next starts. Runtime pending flags and
+     * reconfiguration are only meaningful while the pipeline is running. */
+    const bool running = s_pipeline_run;
     const video_rtsp_enc_params_t old = s_params[stream];
     const bool gop_changed = (in->gop != s_params[VIDEO_RTSP_STREAM_MAIN].gop);
     s_params[stream] = *in;
     if (gop_changed) {
         /* Dual hardware encoder shares one GOP across both streams. */
         s_params[VIDEO_RTSP_STREAM_MAIN].gop = in->gop;
-        s_pending.gop[VIDEO_RTSP_STREAM_MAIN] = true;
 #if CONFIG_RTSP_SUB_STREAM_ENABLE
         s_params[VIDEO_RTSP_STREAM_SUB].gop = in->gop;
-        s_pending.gop[VIDEO_RTSP_STREAM_SUB] = true;
 #endif
     }
-    if (in->bitrate != old.bitrate) {
-        s_pending.bitrate[stream] = true;
-    }
-    if (in->fps != old.fps) {
-        s_pending.fps[stream] = true;
-        /* New fps rebuilds SPS/PPS (VUI timing); force an IDR so the updated
-         * parameter sets are sent in-band immediately instead of at the next
-         * natural keyframe (up to one GOP later). */
-        s_pending.force_idr = true;
-        if (stream == VIDEO_RTSP_STREAM_MAIN) {
-            s_capture_fps = in->fps;
+    if (running) {
+        if (gop_changed) {
+            s_pending.gop[VIDEO_RTSP_STREAM_MAIN] = true;
+#if CONFIG_RTSP_SUB_STREAM_ENABLE
+            s_pending.gop[VIDEO_RTSP_STREAM_SUB] = true;
+#endif
+        }
+        if (in->bitrate != old.bitrate) {
+            s_pending.bitrate[stream] = true;
+        }
+        if (in->fps != old.fps) {
+            s_pending.fps[stream] = true;
+            /* New fps rebuilds SPS/PPS (VUI timing); force an IDR so the updated
+             * parameter sets are sent in-band immediately instead of at the next
+             * natural keyframe (up to one GOP later). */
+            s_pending.force_idr = true;
+        }
+        if (in->qp_min != old.qp_min || in->qp_max != old.qp_max) {
+            s_reconfigure_pending = true;
         }
     }
-    if (in->qp_min != old.qp_min || in->qp_max != old.qp_max) {
-        s_reconfigure_pending = true;
+    if (stream == VIDEO_RTSP_STREAM_MAIN && in->fps != old.fps) {
+        s_capture_fps = in->fps;
     }
     video_rtsp_enc_params_t snapshot[VIDEO_RTSP_STREAM_COUNT];
     memcpy(snapshot, s_params, sizeof(snapshot));

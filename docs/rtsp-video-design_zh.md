@@ -134,6 +134,7 @@ esp_err_t video_rtsp_reconfigure(void);    /* 停流→按新静态参数重建�
 - **静态参数（需重建）**：`qp_min/qp_max` 与分辨率只存在于 `esp_h264_enc_cfg_t`，`esp_h264_enc_hw_set_qp()` 仅在 `esp_h264/hw/src` 内部、未公开导出，因此不直接调用；修改这些参数需走 `video_rtsp_reconfigure()`（先停 camera + 双编码器，再 `esp_h264_enc_dual_hw_new()` 并按原客户端状态恢复），网络侧暂时返回 `501 Not Implemented`。
 - **并发安全**：RTSP 客户端任务绝不直接操作编码器句柄，只把校验后的参数写入 pending 结构并置位；编码任务在每帧 `process_one(0/1)` 之前于帧边界统一 apply，避免与 `esp_h264_enc_dual_process_one()` 并发；`esp_h264_enc_dual_close()/del()` 只在编码任务退出后执行。
 - **持久化**：默认值来自 Kconfig；`persist=true` 时经 `Settings("rtsp_video", true)`（`main/settings.h`）写入 NVS，重启后覆盖编译期默认；`persist=false` 仅临时生效。
+- **空闲预设**：无客户端 PLAYING、流水线未启动时同样可用 `SET_PARAMETER` 预设 bitrate/gop/fps/QP。此时 `video_rtsp_set_params()` 只更新 `s_params[]` 并写 NVS（同步主码流 `s_capture_fps`），不置运行时 pending；下次 PLAY 由 `build_encoder_config()` 按新值初始化编码器。仅运行中才置 pending / 触发 `video_rtsp_reconfigure()`，因此空闲调用不再返回 `503 Service Unavailable`。
 
 **网络自定义协议**（受 `RTSP_ENABLE_PARAM_CONTROL` 控制）：复用已有 RTSP TCP 554 的 `SET_PARAMETER` / `GET_PARAMETER`（`OPTIONS` 的 `Public:` 已声明，无需新增端口或另起协议；VLC/live555 的保活请求为空 body，保持原 `200 OK` 行为），以 `text/parameters` 承载 `x-h264-*` 自定义头：
 
@@ -287,3 +288,45 @@ CONFIG_VFS_MAX_COUNT=12
 3. **RTSP 音轨（最后）**：默认 G.711A(PCMA)、Kconfig 可选 AAC-LC，`AudioService` 非阻塞 tap、双轨 SDP/RTP 会话与实机音视频并发验证。
 
 前两步完成并验证后，才开始第 3 步；音频编码不进入首版上线范围。
+
+---
+
+## 10. WiFi 推流拥塞与马赛克抑制（当前实现）
+
+> 本节记录当前代码中的 WiFi 发送链路与恢复策略，以代码为准，覆盖早期规划中关于发送链路的描述。与 `esp32p4-uvc-video` 项目保持同一套参数和机制。
+
+### 10.1 瓶颈定位
+
+以太网推流 0 丢包，WiFi 推流丢帧/马赛克的根因在 **ESP32-C5 协处理器侧**，不是 P4 SDIO 发送层溢出：
+
+- C5 WiFi TX buffer 动态按需分配，耗尽时 `esp_wifi_internal_tx()` 返回 `ESP_ERR_NO_MEM`，`wifi_tx_with_retry()` 默认 5×1ms 重试耗尽后计 `H2S fail`，造成真实空口丢包。
+- C5 SDIO RX 队列（`CONFIG_ESP_SDIO_RX_Q_SIZE=40`，每包 1536B ≈ 60KB）占用超过 80%（约 32 包）时向主机发 `HOST_INT_START_THROTTLE`，主机置 `wifi_tx_throttling=1`，`sendto()` 返回 `ENOBUFS` 并计入 `flowctrl_drop`（主机 `flwctl{on/off}` 计数未递增，不能作为流控判据）。
+- 带宽本身不是主矛盾：AP 广播 80MHz VHT（center freq 155），但 ESP32-C5 在 11ac/11ax 下最高仅 20MHz（40MHz 只在 11n/11an 可用，不支持 80MHz），实链 `max_rate:144`；8Mbps 平均码率余量充足，问题在于 I 帧/大帧突发打满 C5 缓冲。主机侧 `esp_wifi_set_bandwidths()` 无法让 C5 跑 80MHz，20→40MHz 也不是解法。
+
+### 10.2 生效参数
+
+| 位置 | 参数 | 值 | 作用 |
+|---|---|---|---|
+| 板级 `sdkconfig_append` / `sdkconfig` | `CONFIG_WIFI_RMT_STATIC_RX_BUFFER_NUM` | 16 | 主机 RPC 覆盖 C5 初始化值；静态 RX 每块约 1.6KB、在 `esp_wifi_init` 时一次分配，保留 16 以保证 OTA/HTTP 下载吞吐 |
+| 同上 | `CONFIG_WIFI_RMT_DYNAMIC_RX_BUFFER_NUM` | 16 | 原 64→32→16；视频推流是纯 TX，但设备下载走 RX，取 16 作为内存与下载速度的折中 |
+| 同上 | `CONFIG_WIFI_RMT_DYNAMIC_TX_BUFFER_NUM` | 96 | 原 64；动态 buffer 按需从堆分配，C5 内部堆总计约 112KiB（DRAM 96KiB + RTC fast 16KiB），96 是上限不是预分配 |
+| 同上 | `CONFIG_WIFI_RMT_TX_BA_WIN` / `RX_BA_WIN` | 32 / 16 | 发送维持 32；RX BA 16 保证下行 A-MPDU 聚合，且满足 `wifi_init.c` 的 `RX_BA_WIN <= DYNAMIC_RX_BUFFER_NUM` |
+| C5 固件 `sdkconfig.defaults.esp32c5` | `CONFIG_ESP_SDIO_RX_Q_SIZE` / `TX_Q_SIZE` | 40 / 8 | RX 静态 40×1536B=60KiB 走视频上行；TX_Q_SIZE 20→8 使 C5→主机 mempool 从 22→10 块，真实省约 18KiB 堆给 WiFi TX（需重刷 C5） |
+| C5 固件 `sdkconfig.defaults.esp32c5` | `CONFIG_ESP_HOSTED_WIFI_TX_NUM_RETRY` | 20 | 原 5×1ms 太短导致 `H2S fail`；扩到 20×1ms，零 RAM 成本（需重刷 C5） |
+| `main/video_rtsp/rtp_sender.c` | `RTP_SEND_RETRIES` | 100 × 1ms | 扛住 C5 20~50ms 流控停顿，避免瞬时背压触发整帧中止 |
+| `main/video_rtsp/rtp_sender.c` | `RTP_PACE_PKTS_PER_TICK` | 1 | WiFi-only 帧内 pacing，每成功发 1 包让出 1 tick（约 1.4MB/s ≈ 11Mbps），使 C5 RX 队列到达 80% 高水位的时间翻倍到约 32ms |
+| `main/video_rtsp/rtsp_server.c` | `RTSP_TX_QUEUE_DEPTH` | 12 | 约 400ms@30fps，吸收 pacing 后的 I 帧突发（可达 ~135ms） |
+
+Pacing 只针对 WiFi STA 出口：`handle_setup()` 用 `wifi_sta_is_local_ip(local_ip)` 判断 RTSP 连接的本地 IP 是否等于 STA netif 地址，命中才调用 `rtp_session_set_pace(..., true)`；以太网维持原突发发送。
+
+### 10.3 恢复策略与诊断
+
+- `rtp_send_datagram()` 任一包重试耗尽即中止整帧，避免残缺 NAL 污染解码；`rtx_task()` 随即 flush 该客户端全部排队帧并置 `tx_wait_idr=true`，后续非 IDR 丢弃直到自然 IDR。**`sendto` 失败路径不强制请求 IDR**，避免给已拥塞链路再叠 I 帧突发。
+- 队列溢出/发送失败后的重同步**不主动强制请求 IDR**（IDR 远大于 P 帧，会给已拥塞的链路再叠加突发，反而加重马赛克），仅置 `tx_wait_idr=true` 丢弃非 IDR 帧，等待编码器的自然 IDR（GOP=30，约 1.1s）。`s_param_handlers.force_idr` 只由 `SET_PARAMETER x-h264-force-idr: 1`、运行时改 fps 等显式控制操作触发。
+- 两条 flush 路径均打 `ESP_LOGW`：`TX queue full (depth=..., flush N queued frames, tx_wait_idr=true)` 与 `TX send failed (...)`；配合主机 `stats: STA` 的 `flowctrl_drop` 及 `enc stats` 的 `txdrop / txovf / txslow / txmax / rtp_fail` 判断瓶颈位置。
+
+### 10.4 实测边界
+
+- pacing=2 时 C5 流控频繁（`flowctrl_drop` 每 10s +~1700）；pacing=1 后基本消失，8Mbps/1080p30 下处于临界平衡，仍可能偶发 `TX queue full`（约 7 次/170s，集中在连接前期）。
+- 8Mbps 下编码侧依然偏载：`enc≈35ms > 33.3ms`、`fps≈27`、`qdrop≈26~30`/10s，会放大帧间隔抖动与接收端马赛克。若要彻底清掉偶发 flush，需把码率降到 5~6Mbps 或降低帧率。
+- C5 固件 `CONFIG_ESP_HOSTED_WIFI_TX_NUM_RETRY` 已由 5 调至 20、`CONFIG_ESP_SDIO_TX_Q_SIZE` 由 20 调至 8（需重刷 C5 后生效）；5×1ms 时实测 `H2S fail` 约 0.37%，调整后待复测。
