@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -30,6 +32,11 @@ esp_err_t wifi_apply_config(const char *ssid, const char *password);
  * @brief Initialize WiFi station using CONFIG_WIFI_SSID / CONFIG_WIFI_PASSWORD.
  */
 esp_err_t wifi_init(void);
+
+/**
+ * @brief True if @p local_ip (network byte order) is the WiFi STA address.
+ */
+bool wifi_sta_is_local_ip(uint32_t local_ip);
 
 #ifdef __cplusplus
 }

@@ -25,6 +25,7 @@
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "rtp_sender.h"
+#include "wifi_init.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -69,8 +70,11 @@ typedef enum {
  * save, air retry, SDIO backpressure) can hold one rtx frame send past the
  * 33ms frame period; with a single slot that dropped a whole P frame and
  * corrupted every following P frame until the next IDR (visible mosaic).
- * Four queued frames (~130ms at 30fps) absorb such jitter. */
-#define RTSP_TX_QUEUE_DEPTH 4
+ * Twelve queued frames (~400ms at 30fps) absorb paced I-frame bursts (up to
+ * ~135ms) without flushing the queue and waiting for a natural IDR. Frames
+ * are shared ref-counted allocations, so depth costs only held references,
+ * not 12 fixed frame buffers per client. */
+#define RTSP_TX_QUEUE_DEPTH 12
 
 /* Shared, reference-counted coded frame. Allocated per stream frame and
  * referenced by every client queue it enters, so PSRAM cost is one copy per
@@ -235,11 +239,15 @@ static void rtx_task(void* arg) {
                  * flush and wait for the next natural IDR. Do not force an
                  * extra IDR here: the failure means the link is congested and
                  * an IDR burst would worsen it. */
+                uint8_t queued;
                 xSemaphoreTake(c->tx_mutex, portMAX_DELAY);
-                s_tx_drop_count += c->tx_count;
+                queued = c->tx_count;
+                s_tx_drop_count += queued;
                 tx_queue_flush_locked(c);
                 c->tx_wait_idr = true;
                 xSemaphoreGive(c->tx_mutex);
+                ESP_LOGW(TAG, "TX send failed (session=%08lx): flush %u queued frames, tx_wait_idr=true (drops=%lu)",
+                         (unsigned long)sid, (unsigned)queued, (unsigned long)s_tx_drop_count);
             }
         }
     }
@@ -334,6 +342,8 @@ void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t 
             memcpy(f->data, frame, len);
         }
 
+        uint8_t flushed = 0;
+        bool queue_full = false;
         xSemaphoreTake(c->tx_mutex, portMAX_DELAY);
         if (c->tx_count >= RTSP_TX_QUEUE_DEPTH) {
             /* Client rtx_task is more than RTSP_TX_QUEUE_DEPTH frames behind:
@@ -341,9 +351,11 @@ void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t 
              * later P frames after dropping one would keep the decoder
              * corrupt until the next natural IDR anyway. */
             s_tx_queue_overflows++;
-            s_tx_drop_count += c->tx_count;
+            flushed = c->tx_count;
+            s_tx_drop_count += flushed;
             tx_queue_flush_locked(c);
             c->tx_wait_idr = true;
+            queue_full = true;
         }
         bool accept = true;
         if (c->tx_wait_idr) {
@@ -362,6 +374,12 @@ void rtsp_server_broadcast_h264(uint8_t stream_id, const uint8_t* frame, size_t 
             xSemaphoreGive(c->tx_ready);
         }
         xSemaphoreGive(c->tx_mutex);
+        if (queue_full) {
+            ESP_LOGW(TAG, "TX queue full (depth=%u, session=%08lx): flush %u queued frames, tx_wait_idr=true (ovf=%lu, drops=%lu)",
+                     (unsigned)RTSP_TX_QUEUE_DEPTH, (unsigned long)c->session_id,
+                     (unsigned)flushed, (unsigned long)s_tx_queue_overflows,
+                     (unsigned long)s_tx_drop_count);
+        }
     }
     xSemaphoreGive(s_rtsp.clients_mutex);
     /* Drop the producer reference; frees the frame if no client kept it. */
@@ -628,6 +646,7 @@ static void __attribute__((noinline)) handle_setup(rtsp_client_t* c, int fd, int
             send_response(fd, resp);
             return;
         }
+        rtp_session_set_pace(&c->rtp, wifi_sta_is_local_ip(local_ip));
         rtp_session_set_fps(&c->rtp, RTSP_DEFAULT_FPS);
     }
 

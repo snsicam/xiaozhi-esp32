@@ -32,15 +32,27 @@ uint32_t rtp_send_fail_count(void) { return s_send_fail_count; }
 #define RTP_MTU 1400
 #define RTP_HEADER_SIZE 12
 
-/* On sendto() failure (e.g. ENOBUFS from WiFi/ETH TX ring pressure during
- * a frame burst), retry with short backoff. Mirrors the esp32p4-uvc-video
- * project (20 retries x 1ms): a fine-grained retry loop keeps the rtx task
- * from stalling on any single datagram, which is critical for end-to-end
- * latency at 30fps — the frame period is 33ms, so any blocking here pushes
- * the whole frame past its deadline. Total budget ~20ms, well under one
- * frame period. */
-#define RTP_SEND_RETRIES 20
+/* On sendto() failure retry with short backoff. Two different kinds of
+ * failures are hidden here:
+ *  - ESP-Hosted flow-control backpressure (lwIP sendto returns ENOBUFS while
+ *    the C5 SDIO RX queue is above its high-water mark). At 8Mbps the C5 can
+ *    stay throttled for 20-50ms while its recv task waits for WiFi TX buffers
+ *    to free up; aborting after 20 retries turned a transient pause into a
+ *    truncated frame + wait-for-IDR (about 1s of dropped frames), so allow up
+ *    to ~100ms before giving up.
+ *  - socket errors. */
+#define RTP_SEND_RETRIES 100
 #define RTP_SEND_RETRY_DELAY_MS 1
+
+/* WiFi-only intra-frame pacing: the C5 SDIO RX queue holds 40 x 1536B and
+ * asserts flow control at 80% (32 packets). At 2 packets/tick that high-water
+ * mark fills in ~16ms, so even a brief C5 WiFi TX stall triggers
+ * HOST_INT_START_THROTTLE, making the host drop packets (flowctrl_drop) and
+ * stalling rtx_task until the queue flush. 1 packet/tick (~1.4MB/s = ~11Mbps)
+ * still covers the 7-8Mbps video stream while doubling the time to reach the
+ * throttle threshold (~32ms). Ethernet has no such bottleneck, so pacing is
+ * enabled per session only when the client is on the WiFi interface. */
+#define RTP_PACE_PKTS_PER_TICK 1
 
 /* 90kHz clock ticks per frame at 30fps */
 #define TICKS_PER_FRAME_30FPS 3000
@@ -55,6 +67,10 @@ static int rtp_send_datagram(rtp_session_t* s, const uint8_t* pkt, size_t len) {
     for (int attempt = 0; attempt < RTP_SEND_RETRIES; attempt++) {
         ret = sendto(s->sock_fd, pkt, len, 0, (struct sockaddr*)&s->dest, sizeof(s->dest));
         if (ret == (int)len) {
+            if (s->pace_tx && ++s->pace_cnt >= RTP_PACE_PKTS_PER_TICK) {
+                s->pace_cnt = 0;
+                vTaskDelay(1);
+            }
             return ret;
         }
         if (ret >= 0) {
@@ -249,6 +265,13 @@ void rtp_session_set_dest(rtp_session_t* session, uint32_t client_ip, uint16_t c
 
     ESP_LOGI(TAG, "RTP dest: %d.%d.%d.%d:%d", (client_ip) & 0xFF, (client_ip >> 8) & 0xFF,
              (client_ip >> 16) & 0xFF, (client_ip >> 24) & 0xFF, client_port);
+}
+
+void rtp_session_set_pace(rtp_session_t* session, bool enable) {
+    if (session) {
+        session->pace_tx = enable;
+        session->pace_cnt = 0;
+    }
 }
 
 void rtp_session_set_fps(rtp_session_t* session, uint8_t fps) {

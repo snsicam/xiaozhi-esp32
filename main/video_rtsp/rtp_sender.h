@@ -23,6 +23,8 @@ typedef struct {
     uint32_t timestamp;           /* 90kHz RTP clock */
     uint32_t timestamp_step;      /* 90kHz ticks per frame, derived from FPS */
     bool active;                  /* True when PLAY is active */
+    bool pace_tx;                 /* Pace bursts (WiFi egress only) */
+    uint8_t pace_cnt;             /* Packets sent in current pacing window */
 } rtp_session_t;
 
 /**
@@ -42,6 +44,11 @@ esp_err_t rtp_session_init(rtp_session_t *session, uint32_t local_ip);
  */
 void rtp_session_set_dest(rtp_session_t *session,
                            uint32_t client_ip, uint16_t client_port);
+
+/**
+ * @brief Enable/disable intra-frame pacing (use for WiFi egress)
+ */
+void rtp_session_set_pace(rtp_session_t *session, bool enable);
 
 /**
  * @brief Set frame rate so the 90kHz RTP timestamp advances correctly

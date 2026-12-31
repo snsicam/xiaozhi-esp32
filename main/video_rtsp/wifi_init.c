@@ -36,6 +36,7 @@ static const char *TAG = "wifi_init";
 #define WIFI_RECONNECT_DELAY_US (1000 * 1000)
 
 static esp_timer_handle_t s_reconnect_timer;
+static esp_netif_t *s_sta_netif;
 static bool s_wifi_started;
 
 static void wifi_reconnect_cb(void *arg)
@@ -124,6 +125,7 @@ esp_err_t wifi_init_base(void)
         ESP_LOGE(TAG, "Failed to create WiFi STA netif");
         return ESP_FAIL;
     }
+    s_sta_netif = sta_netif;
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ret = esp_wifi_init(&cfg);
@@ -190,4 +192,16 @@ esp_err_t wifi_init(void)
 {
     ESP_RETURN_ON_ERROR(wifi_init_base(), TAG, "wifi_init_base failed");
     return wifi_apply_config(CONFIG_RTSP_WIFI_SSID, CONFIG_RTSP_WIFI_PASSWORD);
+}
+
+bool wifi_sta_is_local_ip(uint32_t local_ip)
+{
+    if (!s_sta_netif || local_ip == 0) {
+        return false;
+    }
+    esp_netif_ip_info_t info = { 0 };
+    if (esp_netif_get_ip_info(s_sta_netif, &info) != ESP_OK) {
+        return false;
+    }
+    return info.ip.addr == local_ip;
 }
